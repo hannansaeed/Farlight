@@ -1,8 +1,14 @@
 package com.example.chatapp.ui.moth
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -50,6 +56,7 @@ private enum class FunTileItem(
     TOD("tod", "truth or dare", WaxSealRed, isGame = true),
     NOTES("notes", "notes", LanternAmber, isGame = false),
     SCREENTIME("screentime", "screentime", Color(0xFF70D6FF), isGame = false),
+    WISH("wish", "wish", Color(0xFFFF8EC7), isGame = false),
 }
 
 @Composable
@@ -135,6 +142,23 @@ private fun PixelFunTileLogo(
                 drawRect(Color(0x66FFFFFF), Offset(2.8f * u, 7.0f * u), Size(2.4f * u, 1.0f * u))
                 drawRect(Color(0x66FFFFFF), Offset(6.6f * u, 4.0f * u), Size(2.4f * u, 1.0f * u))
                 drawRect(Color(0x66FFFFFF), Offset(10.4f * u, 5.5f * u), Size(2.4f * u, 1.0f * u))
+            }
+            FunTileItem.WISH -> {
+                // Pixel wishing star + twin glow sparkles
+                val starGold = LanternAmber
+                val pinkGlow = Color(0xFFFF8EC7)
+                val highlight = Color(0x99FFFFFF)
+                // Main stepped wishing star in center
+                drawRect(starGold, Offset(7.0f * u, 2.0f * u), Size(2.0f * u, 11.5f * u))
+                drawRect(starGold, Offset(2.5f * u, 6.0f * u), Size(11.0f * u, 2.2f * u))
+                drawRect(starGold, Offset(5.0f * u, 4.2f * u), Size(6.0f * u, 5.6f * u))
+                drawRect(starGold, Offset(3.8f * u, 9.8f * u), Size(2.4f * u, 3.0f * u))
+                drawRect(starGold, Offset(9.8f * u, 9.8f * u), Size(2.4f * u, 3.0f * u))
+                drawRect(highlight, Offset(6.2f * u, 4.8f * u), Size(2.0f * u, 2.0f * u))
+                // Pink sparkle accents
+                drawRect(pinkGlow, Offset(2.0f * u, 2.2f * u), Size(2.0f * u, 2.0f * u))
+                drawRect(pinkGlow, Offset(12.0f * u, 2.5f * u), Size(1.6f * u, 1.6f * u))
+                drawRect(pinkGlow, Offset(12.2f * u, 11.8f * u), Size(1.8f * u, 1.8f * u))
             }
         }
     }
@@ -305,6 +329,7 @@ fun MothMiniGameView(
                         onExitToHub = { activeItem = null },
                     )
                     FunTileItem.SCREENTIME -> ScreentimeActivityView(state = state)
+                    FunTileItem.WISH -> WishActivityView(state = state)
                 }
             }
         }
@@ -2325,6 +2350,558 @@ private fun ScreentimeActivityView(state: MothState) {
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WishActivityView(state: MothState) {
+    val context = LocalContext.current
+    val wishAccent = Color(0xFFFF8EC7)
+    val activePair = state.activeWishPair
+    val pendingIncoming = state.pendingIncomingWishes
+    val pendingOutgoing = state.pendingOutgoingWish
+
+    var peerHandleInput by remember { mutableStateOf("") }
+    var pairError by remember { mutableStateOf<String?>(null) }
+    var myWishDraft by remember(activePair?.pairId) { mutableStateOf(activePair?.myText.orEmpty()) }
+    var wishSaveFeedback by remember { mutableStateOf<String?>(null) }
+    var confirmUnpair by remember(activePair?.pairId) { mutableStateOf(false) }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            state.setWishNotificationEnabled(true)
+        } else {
+            pairError = "notification permission is required to show the bar note"
+        }
+    }
+
+    val candidatePeers = remember(state.conversations, state.currentUsername) {
+        state.conversations
+            .filter { !it.isGroup && !it.name.equals("support", ignoreCase = true) }
+            .map { it.name.lowercase() }
+            .distinct()
+            .filter { it != state.currentUsername.lowercase() }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // Persistent Notification Toggle Card
+        SteppedBox(
+            modifier = Modifier.fillMaxWidth(),
+            backgroundColor = MothHeaderBg,
+            borderColor = if (state.wishNotifEnabled) wishAccent else TheirBubbleBorder,
+            cutSize = 4.dp,
+            borderWidth = 2.dp,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = "notification bar note",
+                        fontFamily = PixelifySans,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = wishAccent,
+                    )
+                    Text(
+                        text = when {
+                            state.wishNotifEnabled && activePair != null ->
+                                "persistent notification active for @${activePair.partnerUsername}"
+                            state.wishNotifEnabled ->
+                                "on • pair with someone to show their text"
+                            else ->
+                                "turn on to keep your paired user's text in your notification bar"
+                        },
+                        fontFamily = PixelifySans,
+                        fontSize = 11.sp,
+                        color = MutedText,
+                    )
+                }
+                SteppedButton(
+                    text = if (state.wishNotifEnabled) "on" else "off",
+                    onClick = {
+                        pairError = null
+                        if (!state.wishNotifEnabled) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                val granted = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.POST_NOTIFICATIONS,
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (!granted) {
+                                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    return@SteppedButton
+                                }
+                            }
+                            state.setWishNotificationEnabled(true)
+                        } else {
+                            state.setWishNotificationEnabled(false)
+                        }
+                    },
+                    backgroundColor = if (state.wishNotifEnabled) SecureGreen else MothBgDark,
+                    borderColor = if (state.wishNotifEnabled) Color(0xFF4CA877) else TheirBubbleBorder,
+                    textColor = if (state.wishNotifEnabled) MothBgDark else MutedText,
+                    cutSize = 3.dp,
+                    modifier = Modifier.testTag("wish_notif_toggle_button"),
+                )
+            }
+        }
+
+        if (activePair != null) {
+            // Paired Header Card
+            SteppedBox(
+                modifier = Modifier.fillMaxWidth(),
+                backgroundColor = MothHeaderBg,
+                borderColor = wishAccent,
+                cutSize = 4.dp,
+                borderWidth = 2.dp,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "paired with @${activePair.partnerUsername}",
+                                fontFamily = PixelifySans,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = wishAccent,
+                            )
+                            Text(
+                                text = "1 pair limit active",
+                                fontFamily = PixelifySans,
+                                fontSize = 10.sp,
+                                color = MutedText,
+                            )
+                        }
+                        if (!confirmUnpair) {
+                            SteppedButton(
+                                text = "unpair",
+                                onClick = { confirmUnpair = true },
+                                backgroundColor = MothBgDark,
+                                borderColor = WaxSealRed,
+                                textColor = WaxSealRed,
+                                cutSize = 2.dp,
+                                modifier = Modifier.testTag("wish_unpair_button"),
+                            )
+                        } else {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                SteppedButton(
+                                    text = "no",
+                                    onClick = { confirmUnpair = false },
+                                    backgroundColor = MothBgDark,
+                                    borderColor = TheirBubbleBorder,
+                                    textColor = TheirBubbleText,
+                                    cutSize = 2.dp,
+                                )
+                                SteppedButton(
+                                    text = "yes",
+                                    onClick = {
+                                        confirmUnpair = false
+                                        state.unpairWish()
+                                    },
+                                    backgroundColor = WaxSealRed,
+                                    borderColor = WaxSealRed,
+                                    textColor = Color.White,
+                                    cutSize = 2.dp,
+                                    modifier = Modifier.testTag("wish_confirm_unpair_button"),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Partner's Text Card (shown in notification bar when ON)
+            SteppedBox(
+                modifier = Modifier.fillMaxWidth(),
+                backgroundColor = MothHeaderBg,
+                borderColor = LanternAmber,
+                cutSize = 4.dp,
+                borderWidth = 2.dp,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "from @${activePair.partnerUsername}",
+                            fontFamily = PixelifySans,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = LanternAmber,
+                        )
+                        if (activePair.partnerUpdatedAt > 0L) {
+                            val ts = SimpleDateFormat("h:mm a", Locale.getDefault())
+                                .format(Date(activePair.partnerUpdatedAt)).lowercase()
+                            Text(
+                                text = ts,
+                                fontFamily = PixelifySans,
+                                fontSize = 10.sp,
+                                color = MutedText,
+                            )
+                        }
+                    }
+                    Text(
+                        text = activePair.partnerText.ifBlank { "waiting for @${activePair.partnerUsername} to write something..." },
+                        fontFamily = PixelifySans,
+                        fontSize = 15.sp,
+                        color = if (activePair.partnerText.isBlank()) MutedText else TheirBubbleText,
+                    )
+                }
+            }
+
+            // Your Wish Input Card (appears on partner's notification bar)
+            SteppedBox(
+                modifier = Modifier.fillMaxWidth(),
+                backgroundColor = MothHeaderBg,
+                borderColor = TheirBubbleBorder,
+                cutSize = 4.dp,
+                borderWidth = 1.dp,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "write for @${activePair.partnerUsername}",
+                        fontFamily = PixelifySans,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        color = TheirBubbleText,
+                    )
+                    SteppedBox(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 68.dp),
+                        backgroundColor = MothBgDark,
+                        borderColor = TheirBubbleBorder,
+                        cutSize = 3.dp,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            if (myWishDraft.isEmpty()) {
+                                Text(
+                                    text = "write something for their notification bar...",
+                                    fontFamily = PixelifySans,
+                                    fontSize = 12.sp,
+                                    color = PlaceholderText,
+                                )
+                            }
+                            BasicTextField(
+                                value = myWishDraft,
+                                onValueChange = {
+                                    if (it.length <= 240) {
+                                        myWishDraft = it
+                                        wishSaveFeedback = null
+                                    }
+                                },
+                                textStyle = TextStyle(
+                                    fontFamily = PixelifySans,
+                                    fontSize = 14.sp,
+                                    color = TheirBubbleText,
+                                ),
+                                cursorBrush = SolidColor(wishAccent),
+                                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                                maxLines = 4,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("wish_text_input"),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = wishSaveFeedback ?: "${myWishDraft.length}/240",
+                            fontFamily = PixelifySans,
+                            fontSize = 11.sp,
+                            color = if (wishSaveFeedback == "updated") SecureGreen else MutedText,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (myWishDraft.isNotBlank()) {
+                                SteppedButton(
+                                    text = "clear",
+                                    onClick = {
+                                        myWishDraft = ""
+                                        state.updateMyWishText("") { ok ->
+                                            wishSaveFeedback = if (ok) "cleared" else "failed"
+                                        }
+                                    },
+                                    backgroundColor = MothBgDark,
+                                    borderColor = TheirBubbleBorder,
+                                    textColor = MutedText,
+                                    cutSize = 3.dp,
+                                )
+                            }
+                            SteppedButton(
+                                text = "update",
+                                onClick = {
+                                    state.updateMyWishText(myWishDraft) { ok ->
+                                        wishSaveFeedback = if (ok) "updated" else "failed to update"
+                                    }
+                                },
+                                backgroundColor = MyBubbleFill,
+                                borderColor = wishAccent,
+                                textColor = MyBubbleText,
+                                cutSize = 3.dp,
+                                modifier = Modifier.testTag("wish_save_text_button"),
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // Incoming Pair Requests
+            if (pendingIncoming.isNotEmpty()) {
+                SteppedBox(
+                    modifier = Modifier.fillMaxWidth(),
+                    backgroundColor = MothHeaderBg,
+                    borderColor = wishAccent,
+                    cutSize = 4.dp,
+                    borderWidth = 2.dp,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "pair requests",
+                            fontFamily = PixelifySans,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = wishAccent,
+                        )
+                        pendingIncoming.forEach { req ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "@${req.requestedBy} wants to pair",
+                                    fontFamily = PixelifySans,
+                                    fontSize = 12.sp,
+                                    color = TheirBubbleText,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    SteppedButton(
+                                        text = "decline",
+                                        onClick = {
+                                            pairError = null
+                                            state.respondWishPairRequest(req, false)
+                                        },
+                                        backgroundColor = MothBgDark,
+                                        borderColor = WaxSealRed,
+                                        textColor = WaxSealRed,
+                                        cutSize = 2.dp,
+                                    )
+                                    SteppedButton(
+                                        text = "accept",
+                                        onClick = {
+                                            pairError = null
+                                            state.respondWishPairRequest(req, true) { err -> pairError = err }
+                                        },
+                                        backgroundColor = SecureGreen,
+                                        borderColor = Color(0xFF4CA877),
+                                        textColor = MothBgDark,
+                                        cutSize = 2.dp,
+                                        modifier = Modifier.testTag("accept_wish_${req.requestedBy}"),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Outgoing Pending Request
+            if (pendingOutgoing != null) {
+                SteppedBox(
+                    modifier = Modifier.fillMaxWidth(),
+                    backgroundColor = MothHeaderBg,
+                    borderColor = LanternAmber,
+                    cutSize = 4.dp,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "waiting for @${pendingOutgoing.targetUser} to accept...",
+                            fontFamily = PixelifySans,
+                            fontSize = 12.sp,
+                            color = LanternAmber,
+                            modifier = Modifier.weight(1f),
+                        )
+                        SteppedButton(
+                            text = "cancel",
+                            onClick = { state.cancelOutgoingWishRequest(pendingOutgoing.pairId) },
+                            backgroundColor = MothBgDark,
+                            borderColor = WaxSealRed,
+                            textColor = WaxSealRed,
+                            cutSize = 2.dp,
+                        )
+                    }
+                }
+            }
+
+            // Pair Up Input Card
+            Text(
+                text = "pair with one user",
+                fontFamily = PixelifySans,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                color = wishAccent,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SteppedBox(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp),
+                    backgroundColor = MothHeaderBg,
+                    borderColor = TheirBubbleBorder,
+                    cutSize = 3.dp,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (peerHandleInput.isEmpty()) {
+                            Text(
+                                text = "username to pair...",
+                                fontFamily = PixelifySans,
+                                fontSize = 12.sp,
+                                color = PlaceholderText,
+                            )
+                        }
+                        BasicTextField(
+                            value = peerHandleInput,
+                            onValueChange = {
+                                peerHandleInput = it
+                                pairError = null
+                            },
+                            textStyle = TextStyle(
+                                fontFamily = PixelifySans,
+                                fontSize = 13.sp,
+                                color = TheirBubbleText,
+                            ),
+                            cursorBrush = SolidColor(wishAccent),
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("wish_peer_input"),
+                        )
+                    }
+                }
+                SteppedButton(
+                    text = "pair",
+                    onClick = {
+                        val clean = peerHandleInput.trim().removePrefix("@").lowercase()
+                        if (clean.isBlank()) {
+                            pairError = "enter username"
+                            return@SteppedButton
+                        }
+                        pairError = null
+                        state.requestWishPair(
+                            peerUsername = clean,
+                            onError = { err -> pairError = err },
+                            onSuccess = { peerHandleInput = "" },
+                        )
+                    },
+                    backgroundColor = MyBubbleFill,
+                    borderColor = wishAccent,
+                    textColor = MyBubbleText,
+                    cutSize = 3.dp,
+                    modifier = Modifier.testTag("wish_pair_send_button"),
+                )
+            }
+
+            if (candidatePeers.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    candidatePeers.forEach { peer ->
+                        SteppedBox(
+                            modifier = Modifier
+                                .clickable {
+                                    peerHandleInput = peer
+                                    pairError = null
+                                }
+                                .testTag("wish_pick_$peer"),
+                            backgroundColor = MothHeaderBg,
+                            borderColor = TheirBubbleBorder,
+                            cutSize = 2.dp,
+                        ) {
+                            Text(
+                                text = "@$peer",
+                                fontFamily = PixelifySans,
+                                fontSize = 11.sp,
+                                color = TheirBubbleText,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (pairError != null) {
+            Text(
+                text = pairError.orEmpty(),
+                fontFamily = PixelifySans,
+                fontSize = 11.sp,
+                color = WaxSealRed,
+            )
         }
     }
 }

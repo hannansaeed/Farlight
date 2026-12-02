@@ -4,8 +4,6 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -68,6 +66,8 @@ import coil.compose.AsyncImage
 import com.example.chatapp.ui.components.*
 import com.example.chatapp.ui.moth.*
 import com.example.chatapp.ui.theme.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -116,6 +116,12 @@ fun ChatScreen(
     var showVoiceFilterMenu by remember { mutableStateOf(false) }
     var showPixelStickerMaker by remember { mutableStateOf(false) }
     var pendingAttachment by remember { mutableStateOf<PendingAttachment?>(null) }
+    var pendingMediaDrafts by remember { mutableStateOf<List<MediaDraftItem>>(emptyList()) }
+    var sendMediaJob by remember { mutableStateOf<Job?>(null) }
+    var isSendingMediaBatch by remember { mutableStateOf(false) }
+    var sendingMediaProgress by remember { mutableStateOf<String?>(null) }
+    var sendingMediaProgressValue by remember { mutableStateOf<Float?>(null) }
+    var mediaComposerError by remember { mutableStateOf<String?>(null) }
     var attachmentError by remember { mutableStateOf<String?>(null) }
     var isPreparingAttachment by remember { mutableStateOf(false) }
     var fullScreenPhotoPath by remember { mutableStateOf<String?>(null) }
@@ -303,6 +309,16 @@ fun ChatScreen(
                 viewingViewOnceMessage = null
             }
             pendingStickerCropUri != null -> pendingStickerCropUri = null
+            pendingMediaDrafts.isNotEmpty() -> {
+                sendMediaJob?.cancel()
+                sendMediaJob = null
+                isSendingMediaBatch = false
+                sendingMediaProgress = null
+                sendingMediaProgressValue = null
+                state.cleanupMediaDraftFiles(pendingMediaDrafts)
+                pendingMediaDrafts = emptyList()
+                mediaComposerError = null
+            }
             holdStickerTarget != null -> holdStickerTarget = null
             unpinConfirmMessage != null -> unpinConfirmMessage = null
             fullScreenPhotoPath != null -> fullScreenPhotoPath = null
@@ -345,17 +361,46 @@ fun ChatScreen(
     }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
+        contract = ActivityResultContracts.PickMultipleVisualMedia(10)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
             isPreparingAttachment = true
             attachmentError = null
+            mediaComposerError = null
             showAttachMenu = false
             coroutineScope.launch {
-                val res = state.prepareMediaAttachment(uri)
-                res.onSuccess { pendingAttachment = it }
-                    .onFailure { attachmentError = it.localizedMessage ?: "failed to load media" }
+                val res = state.stageMediaDrafts(uris)
+                res.onSuccess { staged ->
+                    val carriedDraft = draft.trim()
+                    val finalList = if (carriedDraft.isNotEmpty() && staged.isNotEmpty()) {
+                        draft = ""
+                        staged.mapIndexed { idx, item ->
+                            if (idx == 0) item.copy(caption = carriedDraft) else item
+                        }
+                    } else staged
+                    pendingMediaDrafts = finalList
+                }.onFailure {
+                    attachmentError = it.localizedMessage ?: "failed to load media"
+                }
                 isPreparingAttachment = false
+            }
+        }
+    }
+
+    val addMoreMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(10)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            val remaining = (10 - pendingMediaDrafts.size).coerceAtLeast(0)
+            if (remaining <= 0) return@rememberLauncherForActivityResult
+            coroutineScope.launch {
+                val res = state.stageMediaDrafts(uris.take(remaining))
+                res.onSuccess { extra ->
+                    mediaComposerError = null
+                    pendingMediaDrafts = (pendingMediaDrafts + extra).take(10)
+                }.onFailure {
+                    mediaComposerError = it.localizedMessage ?: "failed to load media"
+                }
             }
         }
     }
@@ -368,11 +413,21 @@ fun ChatScreen(
         if (success && uri != null) {
             isPreparingAttachment = true
             attachmentError = null
+            mediaComposerError = null
             showAttachMenu = false
             coroutineScope.launch {
-                val res = state.preparePhotoAttachment(uri)
-                res.onSuccess { pendingAttachment = it }
-                    .onFailure { attachmentError = it.localizedMessage ?: "failed to capture photo" }
+                val res = state.stageCameraPhotoDraft(uri)
+                res.onSuccess { item ->
+                    val carriedDraft = draft.trim()
+                    pendingMediaDrafts = listOf(
+                        if (carriedDraft.isNotEmpty()) {
+                            draft = ""
+                            item.copy(caption = carriedDraft)
+                        } else item
+                    )
+                }.onFailure {
+                    attachmentError = it.localizedMessage ?: "failed to capture photo"
+                }
                 isPreparingAttachment = false
             }
         }
@@ -692,6 +747,7 @@ fun ChatScreen(
                 currentUsername = state.currentUsername,
                 customReactionEmojis = state.customReactionEmojis,
                 voicePlayer = state.voicePlayer,
+                videoUploadProgressMap = state.videoUploadProgressMap,
                 onToggleSelect = { id ->
                     selectedMessageIds = if (id in selectedMessageIds) {
                         selectedMessageIds - id
@@ -830,7 +886,7 @@ fun ChatScreen(
                 val who = if (target.isMine) "you" else target.senderUsername
                 InputModeBanner(
                     label = "replying to @$who",
-                    preview = target.text.ifBlank { target.attachmentName ?: "attachment" },
+                    preview = formatReplyPreview(target),
                     onCancel = { replyingToMessage = null },
                 )
             }
@@ -857,8 +913,15 @@ fun ChatScreen(
                     )
                 },
                 onSendSticker = { sticker ->
-                    state.sendSticker(chatId = activeChatId, sticker = sticker, asViewOnce = false)
+                    val replyTarget = replyingToMessage
+                    replyingToMessage = null
                     showStickerTray = false
+                    state.sendSticker(
+                        chatId = activeChatId,
+                        sticker = sticker,
+                        asViewOnce = false,
+                        replyTo = replyTarget,
+                    )
                 },
                 onHoldSticker = { sticker -> holdStickerTarget = sticker },
             )
@@ -1073,8 +1136,11 @@ fun ChatScreen(
         }
 
         fullScreenVideoPath?.let { videoPath ->
+            val videoMsg = messages.firstOrNull { it.attachmentLocalPath == videoPath }
             ChatFullScreenVideoOverlay(
                 videoPath = videoPath,
+                title = videoMsg?.attachmentName,
+                caption = videoMsg?.text,
                 onSave = {
                     saveMediaFromChat(
                         localPath = videoPath,
@@ -1135,6 +1201,98 @@ fun ChatScreen(
                     holdStickerTarget = null
                 },
                 onCancel = { holdStickerTarget = null },
+            )
+        }
+
+        if (pendingMediaDrafts.isNotEmpty()) {
+            ChatMediaComposerOverlay(
+                state = state,
+                recipientLabel = if (isGroup) cleanChatTitle else "@$cleanChatTitle",
+                drafts = pendingMediaDrafts,
+                replyingToMessage = replyingToMessage,
+                isSending = isSendingMediaBatch,
+                sendingProgressText = sendingMediaProgress,
+                sendingProgressValue = sendingMediaProgressValue,
+                errorMessage = mediaComposerError,
+                onUpdateDraft = { idx, updated ->
+                    if (idx in pendingMediaDrafts.indices) {
+                        pendingMediaDrafts = pendingMediaDrafts.toMutableList().apply {
+                            this[idx] = updated
+                        }
+                    }
+                },
+                onRemoveDraft = { idx ->
+                    if (idx in pendingMediaDrafts.indices && pendingMediaDrafts.size > 1) {
+                        val removed = pendingMediaDrafts[idx]
+                        state.cleanupMediaDraftFiles(listOf(removed))
+                        pendingMediaDrafts = pendingMediaDrafts.toMutableList().apply { removeAt(idx) }
+                    }
+                },
+                onAddMoreMedia = {
+                    addMoreMediaLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                    )
+                },
+                onClearError = { mediaComposerError = null },
+                onSendAll = {
+                    if (isSendingMediaBatch || pendingMediaDrafts.isEmpty()) return@ChatMediaComposerOverlay
+                    isSendingMediaBatch = true
+                    mediaComposerError = null
+                    sendingMediaProgressValue = null
+                    val batch = pendingMediaDrafts
+                    val replyTarget = replyingToMessage
+                    sendMediaJob?.cancel()
+                    sendMediaJob = coroutineScope.launch {
+                        try {
+                            val res = state.sendMediaDraftBatch(
+                                chatId = activeChatId,
+                                drafts = batch,
+                                replyTo = replyTarget,
+                            ) { cur, tot, itemProgress ->
+                                sendingMediaProgress = if (tot > 1) "preparing $cur / $tot..." else "preparing video..."
+                                sendingMediaProgressValue = if (itemProgress != null) {
+                                    ((cur - 1 + itemProgress.coerceIn(0f, 1f)) / tot.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                                } else {
+                                    null
+                                }
+                            }
+                            res.onSuccess {
+                                pendingMediaDrafts = emptyList()
+                                replyingToMessage = null
+                                sendingMediaProgress = null
+                                sendingMediaProgressValue = null
+                                isSendingMediaBatch = false
+                                delay(60)
+                                val countAfter = state.activeMessages.size + (if (state.isContactTyping) 1 else 0)
+                                if (countAfter > 0) listState.scrollToItem(countAfter - 1)
+                            }.onFailure { err ->
+                                mediaComposerError = err.localizedMessage ?: "failed to send media"
+                                sendingMediaProgress = null
+                                sendingMediaProgressValue = null
+                                isSendingMediaBatch = false
+                            }
+                        } catch (_: CancellationException) {
+                            sendingMediaProgress = null
+                            sendingMediaProgressValue = null
+                            isSendingMediaBatch = false
+                        } finally {
+                            sendMediaJob = null
+                            sendingMediaProgress = null
+                            sendingMediaProgressValue = null
+                            isSendingMediaBatch = false
+                        }
+                    }
+                },
+                onDismiss = {
+                    sendMediaJob?.cancel()
+                    sendMediaJob = null
+                    isSendingMediaBatch = false
+                    sendingMediaProgress = null
+                    sendingMediaProgressValue = null
+                    state.cleanupMediaDraftFiles(pendingMediaDrafts)
+                    pendingMediaDrafts = emptyList()
+                    mediaComposerError = null
+                },
             )
         }
 
@@ -1485,6 +1643,7 @@ internal fun StandardMessageBubble(
     isReceiptExpanded: Boolean,
     highlightQuery: String,
     isJumpHighlighted: Boolean = false,
+    uploadProgress: Float? = null,
     onTapBubble: () -> Unit,
     onLongPress: () -> Unit,
     onToggleEmojiReaction: (String) -> Unit,
@@ -1576,6 +1735,37 @@ internal fun StandardMessageBubble(
             }
         } else if (!message.isDeleted && message.attachmentType == AttachmentType.STICKER && message.text.isBlank()) {
             val path = message.attachmentLocalPath
+            if (!message.replyToId.isNullOrBlank() && !message.replyToPreview.isNullOrBlank()) {
+                SteppedBox(
+                    modifier = Modifier
+                        .widthIn(max = 220.dp)
+                        .padding(bottom = 4.dp)
+                        .clickable { onJumpToReply(message.replyToId) }
+                        .testTag("sticker_reply_quote_${message.id}"),
+                    backgroundColor = if (message.isMine) MyBubbleFill.copy(alpha = 0.25f) else TheirBubbleFill,
+                    borderColor = if (isJumpHighlighted) LanternAmber else if (message.isMine) MyBubbleBorder else TheirBubbleBorder,
+                    cutSize = 3.dp,
+                    borderWidth = 1.dp,
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                        Text(
+                            text = "@${message.replyToSender ?: if (isBloomTheme) "bloom" else "lantern"}",
+                            fontFamily = PixelifySans,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp,
+                            color = LanternAmber,
+                        )
+                        Text(
+                            text = message.replyToPreview,
+                            fontFamily = PixelifySans,
+                            fontSize = 11.sp,
+                            color = TheirBubbleText.copy(alpha = 0.85f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
             Box(modifier = Modifier.combinedClickable(onClick = onTapBubble, onLongClick = onLongPress)) {
                 if (!path.isNullOrBlank() && File(path).exists()) {
                     AsyncImage(
@@ -1647,6 +1837,7 @@ internal fun StandardMessageBubble(
                     textColor = textColor,
                     borderColor = border,
                     highlightQuery = highlightQuery,
+                    uploadProgress = uploadProgress,
                     onTapBubble = onTapBubble,
                     onOpenPhoto = onOpenPhoto,
                     onOpenVideo = onOpenVideo,
@@ -1699,6 +1890,7 @@ internal fun DisappearingMessageBubble(
     isReceiptExpanded: Boolean,
     highlightQuery: String,
     isJumpHighlighted: Boolean = false,
+    uploadProgress: Float? = null,
     onTapBubble: () -> Unit,
     onLongPress: () -> Unit,
     onToggleEmojiReaction: (String) -> Unit,
@@ -1744,6 +1936,7 @@ internal fun DisappearingMessageBubble(
                 textColor = textColor,
                 borderColor = border,
                 highlightQuery = highlightQuery,
+                uploadProgress = uploadProgress,
                 onTapBubble = onTapBubble,
                 onOpenPhoto = onOpenPhoto,
                 onOpenVideo = onOpenVideo,
@@ -1928,10 +2121,15 @@ internal fun ViewOnceCard(
     message: MothMessage,
     isReceiptExpanded: Boolean,
     isJumpHighlighted: Boolean = false,
+    uploadProgress: Float? = null,
     onTapCard: () -> Unit,
     onLongPress: () -> Unit,
 ) {
     val isBurned = message.viewOnceStatus != ViewOnceStatus.UNOPENED
+    val isUploadingVideo = message.isMine &&
+        message.attachmentType == AttachmentType.VIDEO &&
+        (message.status == MessageStatus.SENDING || uploadProgress != null)
+    val pct = ((uploadProgress ?: 0f) * 100f).roundToInt().coerceIn(0, 100)
     val mediaWord = when (message.attachmentType) {
         AttachmentType.VIDEO -> "video"
         AttachmentType.PHOTO -> "photo"
@@ -1945,6 +2143,7 @@ internal fun ViewOnceCard(
     }
     val subtitle = when {
         isBurned -> if (isBloomTheme) "flower withered" else "sealed in ash"
+        isUploadingVideo -> "uploading ${pct}% • view once"
         message.isMine -> "sent • view once"
         else -> if (isBloomTheme) "tap to bloom" else "tap to view"
     }
@@ -1968,42 +2167,67 @@ internal fun ViewOnceCard(
             cutSize = 4.dp,
             borderWidth = 2.dp,
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                PixelViewOnceIcon(
-                    tint = if (isBurned) MutedText else if (message.isMine) MyBubbleText else LanternAmber,
-                    active = !isBurned,
-                    modifier = Modifier.size(22.dp),
-                )
-                Column {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Text(
-                            text = title,
-                            fontFamily = PixelifySans,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isBurned) MutedText else if (message.isMine) MyBubbleText else TheirBubbleText,
-                        )
-                        if (message.isStarred && !message.isDeleted) {
-                            PixelStarIcon(
-                                tint = if (message.isMine) MyBubbleText else LanternAmber,
-                                filled = true,
-                                modifier = Modifier.size(11.dp),
-                            )
-                        }
-                    }
-                    Text(
-                        text = subtitle,
-                        fontFamily = PixelifySans,
-                        fontSize = 11.sp,
-                        color = if (isBurned) MutedText else if (message.isMine) MyBubbleText.copy(alpha = 0.78f) else LanternAmber,
+            Column {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    PixelViewOnceIcon(
+                        tint = if (isBurned) MutedText else if (message.isMine) MyBubbleText else LanternAmber,
+                        active = !isBurned,
+                        modifier = Modifier.size(22.dp),
                     )
+                    Column {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Text(
+                                text = title,
+                                fontFamily = PixelifySans,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isBurned) MutedText else if (message.isMine) MyBubbleText else TheirBubbleText,
+                            )
+                            if (message.isStarred && !message.isDeleted) {
+                                PixelStarIcon(
+                                    tint = if (message.isMine) MyBubbleText else LanternAmber,
+                                    filled = true,
+                                    modifier = Modifier.size(11.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            text = subtitle,
+                            fontFamily = PixelifySans,
+                            fontSize = 11.sp,
+                            color = if (isBurned) MutedText else if (message.isMine) MyBubbleText.copy(alpha = 0.78f) else LanternAmber,
+                        )
+                    }
+                }
+                if (isUploadingVideo && !isBurned) {
+                    val animFrac by animateFloatAsState(
+                        targetValue = (uploadProgress ?: 0.04f).coerceIn(0.04f, 1f),
+                        animationSpec = tween(durationMillis = 180),
+                        label = "view_once_video_upload_${message.id}",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
+                            .height(6.dp)
+                            .background(MothBgDark)
+                            .border(1.dp, MyBubbleBorder.copy(alpha = 0.75f))
+                            .testTag("video_upload_progress_${message.id}"),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(animFrac)
+                                .background(LanternAmber),
+                        )
+                    }
                 }
             }
         }
@@ -2022,6 +2246,7 @@ private fun BubbleBodyContent(
     textColor: Color,
     borderColor: Color,
     highlightQuery: String,
+    uploadProgress: Float? = null,
     onTapBubble: () -> Unit,
     onOpenPhoto: (String) -> Unit,
     onOpenVideo: (String) -> Unit,
@@ -2110,6 +2335,7 @@ private fun BubbleBodyContent(
                 onLongPress = onLongPress,
                 onVoicePlayStarted = onVoicePlayStarted,
                 voicePlayer = voicePlayer,
+                uploadProgress = uploadProgress,
             )
         }
 
@@ -2230,6 +2456,7 @@ private fun AttachmentSection(
     onLongPress: () -> Unit,
     onVoicePlayStarted: (MothMessage) -> Unit = {},
     voicePlayer: VoiceNotePlayer?,
+    uploadProgress: Float? = null,
 ) {
     val path = message.attachmentLocalPath
     val fileExists = !path.isNullOrBlank() && File(path).exists()
@@ -2256,9 +2483,16 @@ private fun AttachmentSection(
         }
         AttachmentType.VIDEO -> {
             if (fileExists && path != null) {
+                val isUploading = message.isMine && (message.status == MessageStatus.SENDING || uploadProgress != null)
+                val pct = ((uploadProgress ?: 0f) * 100f).roundToInt().coerceIn(0, 100)
+                val animatedProgress by animateFloatAsState(
+                    targetValue = (uploadProgress ?: 0.04f).coerceIn(0.04f, 1f),
+                    animationSpec = tween(durationMillis = 180),
+                    label = "video_upload_progress_${message.id}",
+                )
                 SteppedBox(
                     modifier = Modifier
-                        .widthIn(min = 175.dp, max = 230.dp)
+                        .widthIn(min = 185.dp, max = 235.dp)
                         .combinedClickable(
                             onClick = { onOpenVideo(path) },
                             onLongClick = onLongPress,
@@ -2269,38 +2503,67 @@ private fun AttachmentSection(
                     cutSize = 3.dp,
                     borderWidth = 1.dp,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        SteppedBox(
-                            modifier = Modifier.size(34.dp),
-                            backgroundColor = LanternAmber,
-                            borderColor = MyBubbleBorder,
-                            cutSize = 2.dp,
-                            borderWidth = 1.dp,
+                    Column {
+                        Row(
+                            modifier = Modifier.padding(
+                                start = 12.dp,
+                                end = 12.dp,
+                                top = 12.dp,
+                                bottom = if (isUploading) 8.dp else 12.dp,
+                            ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                PixelPlayIcon(tint = MothBgDark, modifier = Modifier.size(14.dp))
+                            SteppedBox(
+                                modifier = Modifier.size(34.dp),
+                                backgroundColor = LanternAmber,
+                                borderColor = MyBubbleBorder,
+                                cutSize = 2.dp,
+                                borderWidth = 1.dp,
+                            ) {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    PixelPlayIcon(tint = MothBgDark, modifier = Modifier.size(14.dp))
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = message.attachmentName ?: "video",
+                                    fontFamily = PixelifySans,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = textColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (isUploading) {
+                                        "uploading ${pct}% • ${formatFileSize(message.attachmentSizeBytes)}"
+                                    } else {
+                                        "video • ${formatFileSize(message.attachmentSizeBytes)}"
+                                    },
+                                    fontFamily = PixelifySans,
+                                    fontSize = 10.sp,
+                                    color = if (isUploading) LanternAmber else textColor.copy(alpha = 0.75f),
+                                )
                             }
                         }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = message.attachmentName ?: "video",
-                                fontFamily = PixelifySans,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = textColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "video • ${formatFileSize(message.attachmentSizeBytes)}",
-                                fontFamily = PixelifySans,
-                                fontSize = 10.sp,
-                                color = textColor.copy(alpha = 0.75f),
-                            )
+                        if (isUploading) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                                    .height(6.dp)
+                                    .background(MothBgDark)
+                                    .border(1.dp, borderColor.copy(alpha = 0.75f))
+                                    .testTag("video_upload_progress_${message.id}"),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(animatedProgress)
+                                        .background(LanternAmber),
+                                )
+                            }
                         }
                     }
                 }

@@ -279,7 +279,7 @@ interface MothDao {
     """)
     suspend fun updateMessageStatus(localId: String, status: String, sentAt: Long = 0L, deliveredAt: Long = 0L, readAt: Long = 0L)
 
-    @Query("UPDATE moth_messages SET listenedAt = CASE WHEN :listenedAt > 0 THEN :listenedAt ELSE listenedAt END, status = 'READ', readAt = CASE WHEN readAt <= 0 AND :listenedAt > 0 THEN :listenedAt ELSE readAt END WHERE localId = :localId")
+    @Query("UPDATE moth_messages SET listenedAt = CASE WHEN :listenedAt > 0 THEN :listenedAt ELSE listenedAt END, status = 'READ', deliveredAt = CASE WHEN deliveredAt <= 0 AND :listenedAt > 0 THEN :listenedAt ELSE deliveredAt END, readAt = CASE WHEN readAt <= 0 AND :listenedAt > 0 THEN :listenedAt ELSE readAt END WHERE localId = :localId")
     suspend fun updateMessageListened(localId: String, listenedAt: Long)
 
     @Query("SELECT * FROM moth_stickers WHERE ownerUsername = :ownerUsername ORDER BY createdAt DESC")

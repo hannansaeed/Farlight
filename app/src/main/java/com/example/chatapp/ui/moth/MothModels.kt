@@ -51,6 +51,31 @@ data class PendingAttachment(
     val audioDurationSec: Int = 0,
 )
 
+data class CropRectNorm(
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 1f,
+    val bottom: Float = 1f,
+)
+
+data class MediaDraftItem(
+    val id: String,
+    val sourcePath: String,
+    val type: AttachmentType,
+    val name: String,
+    val mimeType: String,
+    val caption: String = "",
+    val viewOnce: Boolean = false,
+    val editedPath: String? = null,
+    val cropRect: CropRectNorm = CropRectNorm(),
+    val rotationQuarterTurns: Int = 0,
+    val durationMs: Long = 0L,
+    val trimStartMs: Long = 0L,
+    val trimEndMs: Long = 0L,
+    val muteAudio: Boolean = false,
+    val originalSizeBytes: Long = 0L,
+)
+
 data class StorageStats(
     val mediaBytes: Long = 0L,
     val messageCount: Int = 0,
@@ -95,6 +120,7 @@ data class MothMessage(
     val leaveTrace: Boolean = false,
     val burnStartAt: Long = 0L,
     val time: String = "now",
+    val timestamp: Long = 0L,
     val attachmentType: AttachmentType? = null,
     val attachmentName: String? = null,
     val attachmentLocalPath: String? = null,
@@ -204,3 +230,49 @@ data class ScreentimeUserSummary(
     val updatedAt: Long = 0L,
 )
 
+data class WishPairState(
+    val pairId: String,
+    val partnerUsername: String,
+    val status: String, // PENDING | ACTIVE
+    val requestedBy: String,
+    val targetUser: String,
+    val myText: String = "",
+    val partnerText: String = "",
+    val myUpdatedAt: Long = 0L,
+    val partnerUpdatedAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+fun formatReplyPreview(message: MothMessage): String {
+    if (message.isDeleted) return "deleted message"
+    if (message.type == MessageType.VIEW_ONCE) {
+        return when (message.attachmentType) {
+            AttachmentType.PHOTO -> "view once photo"
+            AttachmentType.VIDEO -> "view once video"
+            AttachmentType.VOICE -> "view once voice note"
+            AttachmentType.STICKER -> "view once sticker"
+            AttachmentType.FILE -> "view once file"
+            AttachmentType.CALL -> "voice call"
+            null -> "view once"
+        }
+    }
+    val typeLabel = when (message.attachmentType) {
+        AttachmentType.PHOTO -> "photo"
+        AttachmentType.VIDEO -> "video"
+        AttachmentType.VOICE -> "voice note"
+        AttachmentType.STICKER -> "sticker"
+        AttachmentType.FILE -> "file"
+        AttachmentType.CALL -> when (message.attachmentName) {
+            CallDirection.MISSED.name -> "missed voice call"
+            CallDirection.OUTGOING.name -> "outgoing voice call"
+            else -> "voice call"
+        }
+        null -> null
+    }
+    return when {
+        typeLabel != null && message.text.isNotBlank() -> "$typeLabel: ${message.text}".take(60)
+        typeLabel != null -> typeLabel
+        message.text.isNotBlank() -> message.text.take(60)
+        else -> "message"
+    }
+}

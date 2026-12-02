@@ -1,8 +1,5 @@
 package com.example.chatapp.ui.chat
 
-import android.net.Uri
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -36,7 +33,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.chatapp.ui.components.*
 import com.example.chatapp.ui.moth.*
@@ -700,56 +696,20 @@ internal fun ChatFullScreenPhotoOverlay(
 @Composable
 internal fun ChatFullScreenVideoOverlay(
     videoPath: String,
+    title: String? = null,
+    caption: String? = null,
     onSave: () -> Unit,
     onClose: () -> Unit,
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MothBgDark.copy(alpha = 0.96f))
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(16.dp),
-    ) {
-        AndroidView(
-            factory = { ctx ->
-                VideoView(ctx).apply {
-                    val controller = MediaController(ctx)
-                    controller.setAnchorView(this)
-                    setMediaController(controller)
-                    setVideoURI(Uri.fromFile(File(videoPath)))
-                    setOnPreparedListener { start() }
-                }
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 240.dp, max = 520.dp)
-                .align(Alignment.Center),
-        )
-        Row(
-            modifier = Modifier.align(Alignment.TopEnd),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            SteppedButton(
-                text = "save",
-                onClick = onSave,
-                modifier = Modifier.testTag("save_video_button"),
-                backgroundColor = MothHeaderBg,
-                borderColor = SecureGreen,
-                textColor = SecureGreen,
-                cutSize = 3.dp,
-            )
-            SteppedButton(
-                text = "close",
-                onClick = onClose,
-                modifier = Modifier.testTag("close_video_viewer_button"),
-                backgroundColor = MothHeaderBg,
-                borderColor = LanternAmber,
-                textColor = LanternAmber,
-                cutSize = 3.dp,
-            )
-        }
-    }
+    MothFullScreenVideoPlayer(
+        videoPath = videoPath,
+        title = title,
+        caption = caption,
+        showTopBar = true,
+        showSaveButton = true,
+        onSave = onSave,
+        onClose = onClose,
+    )
 }
 
 @Composable

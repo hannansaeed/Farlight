@@ -39,6 +39,26 @@ class MothFcmService : FirebaseMessagingService() {
             val data = remoteMessage.data
             val relayKind = data["relayKind"]?.trim()?.uppercase().orEmpty()
 
+            if (relayKind == "WISH") {
+                if (!cfg.wishNotifEnabled || data["status"]?.equals("UNPAIRED", ignoreCase = true) == true) {
+                    MothState.cancelWishPersistentNotification(applicationContext)
+                } else {
+                    val partner = data["partnerUsername"]?.trim()?.removePrefix("@")?.lowercase().orEmpty()
+                    if (partner.isNotBlank() && data.containsKey("partnerText")) {
+                        MothState.syncWishPersistentNotification(
+                            context = applicationContext,
+                            username = cfg.username,
+                            wishEnabled = true,
+                            partnerUsername = partner,
+                            partnerText = data["partnerText"].orEmpty(),
+                        )
+                    } else {
+                        MothState.refreshWishNotificationFromFirestore(applicationContext, cfg.username)
+                    }
+                }
+                return@runBlocking
+            }
+
             if (relayKind == "CALL" || !data["callId"].isNullOrBlank()) {
                 handleCallAlert(cfg, data)
                 return@runBlocking
@@ -58,7 +78,8 @@ class MothFcmService : FirebaseMessagingService() {
                 }
             } catch (_: Exception) {}
 
-            if (!processedRelay && cfg.msgNotifEnabled) {
+            val isAlertRelay = relayKind.isBlank() || relayKind == "MESSAGE" || relayKind == "MISSED_CALL"
+            if (!processedRelay && cfg.msgNotifEnabled && isAlertRelay) {
                 postFallbackFcmMessageAlert(cfg.username, remoteMessage)
             }
         }
@@ -68,7 +89,7 @@ class MothFcmService : FirebaseMessagingService() {
         cfg: MothBackgroundSync.BgConfig,
         data: Map<String, String>,
     ) {
-        if (!cfg.callNotifEnabled || MothState.hasActiveUiInstanceFor(cfg.username)) return
+        if (!cfg.callNotifEnabled || MothState.isUiForegroundFor(cfg.username)) return
 
         try {
             val callSnap = db.collection("call_sessions")
@@ -94,15 +115,13 @@ class MothFcmService : FirebaseMessagingService() {
                 val caller = ringingDoc.getString("caller")?.removePrefix("@")?.lowercase().orEmpty()
                 val callTypeStr = ringingDoc.getString("callType") ?: CallType.VOICE.name
                 val callType = runCatching { CallType.valueOf(callTypeStr) }.getOrDefault(CallType.VOICE)
-                val offerSdp = ringingDoc.getString("offerSdp")
-                if (caller.isNotBlank() &&
-                    !offerSdp.isNullOrBlank() &&
-                    !MothBackgroundSync.wasCallNotifiedRecently(applicationContext, ringingDoc.id)
-                ) {
-                    MothBackgroundSync.markCallNotified(applicationContext, ringingDoc.id)
-                    MothState.postIncomingCallNotification(applicationContext, caller, callType)
+                if (caller.isNotBlank()) {
+                    if (!MothBackgroundSync.wasCallNotifiedRecently(applicationContext, ringingDoc.id)) {
+                        MothBackgroundSync.markCallNotified(applicationContext, ringingDoc.id)
+                        MothState.postIncomingCallNotification(applicationContext, caller, callType)
+                    }
+                    return
                 }
-                return
             }
         } catch (_: Exception) {}
 

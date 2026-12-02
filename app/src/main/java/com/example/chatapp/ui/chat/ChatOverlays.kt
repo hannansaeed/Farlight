@@ -1,8 +1,5 @@
 package com.example.chatapp.ui.chat
 
-import android.net.Uri
-import android.widget.MediaController
-import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -39,6 +36,7 @@ import com.example.chatapp.ui.moth.MessageStatus
 import com.example.chatapp.ui.moth.MothConversation
 import com.example.chatapp.ui.moth.MothMessage
 import com.example.chatapp.ui.moth.MothState
+import com.example.chatapp.ui.moth.PrivacyToggleRow
 import com.example.chatapp.ui.moth.UserProfileDetails
 import com.example.chatapp.ui.theme.*
 import java.io.File
@@ -1136,22 +1134,11 @@ fun ViewOnceMediaOverlay(
         ) {
             when {
                 message.attachmentType == AttachmentType.VIDEO && fileExists && path != null -> {
-                    AndroidView(
-                        factory = { ctx ->
-                            VideoView(ctx).apply {
-                                val controller = MediaController(ctx)
-                                controller.setAnchorView(this)
-                                setMediaController(controller)
-                                setVideoURI(Uri.fromFile(File(path)))
-                                setOnPreparedListener { mp ->
-                                    mp.isLooping = true
-                                    start()
-                                }
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 220.dp, max = 480.dp),
+                    MothFullScreenVideoPlayer(
+                        videoPath = path,
+                        showTopBar = false,
+                        showSaveButton = false,
+                        onClose = onCloseAndBurn,
                     )
                 }
                 (message.attachmentType == AttachmentType.PHOTO || message.attachmentType == AttachmentType.STICKER) && fileExists && path != null -> {
@@ -1457,6 +1444,51 @@ fun ContactProfileOverlay(
                         InfoRow("messages", "${profileDetails?.localMessageCount ?: messages.size}", LanternAmber)
                         InfoRow("cipher", "ECDH P-256 + AES-GCM", SecureGreen)
                         InfoRow("key id", state.getPeerKeyFingerprint(contactUsername), MutedText)
+                    }
+                }
+            }
+
+            if (!isSupport) {
+                item {
+                    val customOverride = state.getSaveMediaOverrideForUser(contactUsername)
+                    val effectiveSave = state.shouldAutoSaveMediaForUser(contactUsername)
+                    val subtitle = when (customOverride) {
+                        true -> "custom: always save media from @$contactUsername"
+                        false -> "custom: never auto-save media from @$contactUsername"
+                        null -> if (state.saveMediaByDefault) "following default (on)" else "following default (off)"
+                    }
+                    SteppedBox(
+                        modifier = Modifier.fillMaxWidth(),
+                        backgroundColor = TheirBubbleFill,
+                        borderColor = TheirBubbleBorder,
+                        cutSize = 4.dp,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            PrivacyToggleRow(
+                                title = "save media in storage",
+                                subtitle = subtitle,
+                                checked = effectiveSave,
+                                testTag = "toggle_contact_save_media",
+                                onToggle = {
+                                    state.updateSaveMediaForUser(contactUsername, !effectiveSave)
+                                },
+                            )
+                            if (customOverride != null) {
+                                Text(
+                                    text = "use default (${if (state.saveMediaByDefault) "on" else "off"})",
+                                    fontFamily = PixelifySans,
+                                    fontSize = 11.sp,
+                                    color = LanternAmber,
+                                    modifier = Modifier
+                                        .clickable { state.updateSaveMediaForUser(contactUsername, null) }
+                                        .padding(vertical = 2.dp)
+                                        .testTag("reset_contact_save_media"),
+                                )
+                            }
+                        }
                     }
                 }
             }

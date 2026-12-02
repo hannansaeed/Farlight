@@ -1128,6 +1128,33 @@ fun MothProfileView(
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Text(
+                                    text = "media auto-save",
+                                    fontFamily = PixelifySans,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    color = LanternAmber,
+                                )
+                                PrivacyToggleRow(
+                                    title = "save media in storage by default",
+                                    subtitle = "auto-save incoming photos, videos & files to device storage",
+                                    checked = state.saveMediaByDefault,
+                                    testTag = "toggle_save_media_default",
+                                    onToggle = { state.updateSaveMediaByDefault(!state.saveMediaByDefault) },
+                                )
+                            }
+                        }
+
+                        SteppedBox(
+                            modifier = Modifier.fillMaxWidth(),
+                            backgroundColor = TheirBubbleFill,
+                            borderColor = TheirBubbleBorder,
+                            cutSize = 4.dp,
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
                                     text = "device storage breakdown",
                                     fontFamily = PixelifySans,
                                     fontWeight = FontWeight.Bold,
@@ -1673,7 +1700,7 @@ private fun formatStorageBytes(bytes: Long): String {
 }
 
 @Composable
-private fun PrivacyToggleRow(
+internal fun PrivacyToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,

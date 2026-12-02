@@ -3,6 +3,8 @@ package com.example.chatapp.ui.chat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,7 +16,12 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -29,7 +36,14 @@ import androidx.compose.ui.unit.sp
 import com.example.chatapp.ui.components.*
 import com.example.chatapp.ui.moth.*
 import com.example.chatapp.ui.theme.*
+import kotlinx.coroutines.delay
 import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 
 @Composable
 internal fun ChatScreenHeader(
@@ -617,6 +631,7 @@ internal fun ChatMessageFeed(
     currentUsername: String,
     customReactionEmojis: List<String>,
     voicePlayer: VoiceNotePlayer,
+    videoUploadProgressMap: Map<String, Float> = emptyMap(),
     onToggleSelect: (String) -> Unit,
     onToggleReceipt: (String) -> Unit,
     onSwipeToReply: (MothMessage) -> Unit,
@@ -641,6 +656,27 @@ internal fun ChatMessageFeed(
     onToolbarSaveMedia: (MothMessage) -> Unit,
     onToolbarDelete: (MothMessage) -> Unit,
 ) {
+    var showFloatingDate by remember { mutableStateOf(false) }
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) {
+            showFloatingDate = true
+        } else if (showFloatingDate) {
+            delay(1300L)
+            showFloatingDate = false
+        }
+    }
+
+    val topVisibleDateLabel by remember(messages) {
+        derivedStateOf {
+            if (messages.isEmpty()) ""
+            else {
+                val firstIdx = listState.firstVisibleItemIndex.coerceIn(0, messages.lastIndex)
+                val ts = resolveMessageTimestamp(messages[firstIdx])
+                if (ts > 0L) formatChatDayLabel(chatLocalDate(ts)) else ""
+            }
+        }
+    }
+
     Box(modifier = modifier) {
         PixelStarfield()
 
@@ -661,62 +697,157 @@ internal fun ChatMessageFeed(
             contentPadding = PaddingValues(top = 16.dp, bottom = 16.dp),
         ) {
             itemsIndexed(messages, key = { _, msg -> msg.id }) { idx, msg ->
-                ChatMessageItemRow(
-                    msg = msg,
-                    isSearchMatch = inChatSearchQuery.isNotBlank() &&
-                        !msg.isDeleted && msg.text.contains(inChatSearchQuery.trim(), ignoreCase = true),
-                    inChatSearchQuery = inChatSearchQuery,
-                    isSelected = msg.id in selectedMessageIds,
-                    inSelectionMode = selectedMessageIds.isNotEmpty(),
-                    showSingleToolbar = selectedMessagesCount == 1 &&
-                        singleSelectedMessageId == msg.id &&
-                        !msg.isDeleted &&
-                        msg.type != MessageType.BURNED_TRACE &&
-                        msg.attachmentType != AttachmentType.CALL,
-                    placeToolbarAbove = idx >= (messages.size - 2).coerceAtLeast(0),
-                    isJumpHighlighted = highlightedMessageId == msg.id,
-                    isReceiptExpanded = tappedReceiptMsgId == msg.id,
-                    fontScale = fontScale,
-                    isGroup = isGroup,
-                    currentUsername = currentUsername,
-                    customReactionEmojis = customReactionEmojis,
-                    voicePlayer = voicePlayer,
-                    onToggleSelect = { onToggleSelect(msg.id) },
-                    onTapBubbleAction = {
-                        if (selectedMessageIds.isNotEmpty()) {
-                            onToggleSelect(msg.id)
-                        } else if (!msg.isDeleted) {
-                            onToggleReceipt(msg.id)
+                val msgTs = resolveMessageTimestamp(msg)
+                val msgDay = if (msgTs > 0L) chatLocalDate(msgTs) else null
+                val prevTs = messages.getOrNull(idx - 1)?.let { resolveMessageTimestamp(it) } ?: 0L
+                val prevDay = if (prevTs > 0L) chatLocalDate(prevTs) else null
+                val showDateDivider = msgDay != null && (idx == 0 || prevDay == null || msgDay != prevDay)
+
+                val itemUploadProgress = if (msg.attachmentType == AttachmentType.VIDEO) videoUploadProgressMap[msg.id] else null
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (showDateDivider && msgDay != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = if (idx == 0) 2.dp else 4.dp, bottom = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ChatDatePill(
+                                label = formatChatDayLabel(msgDay),
+                                isFloating = false,
+                                modifier = Modifier.testTag("chat_date_divider_bubble"),
+                            )
                         }
-                    },
-                    onSwipeToReply = { onSwipeToReply(msg) },
-                    onToggleEmojiReaction = { emoji -> onToggleEmojiReaction(msg, emoji) },
-                    onOpenPhoto = onOpenPhoto,
-                    onOpenVideo = onOpenVideo,
-                    onOpenFile = onOpenFile,
-                    onJumpToReply = onJumpToReply,
-                    onVoicePlayStarted = onVoicePlayStarted,
-                    onViewOnceTap = { onViewOnceTap(msg) },
-                    onFavoriteSticker = { onFavoriteSticker(msg) },
-                    onCallBack = onCallBack,
-                    onToolbarReact = { emoji -> onToolbarReact(msg, emoji) },
-                    onOpenEditReactions = onOpenEditReactions,
-                    onToolbarReply = { onToolbarReply(msg) },
-                    onToolbarCopy = { onToolbarCopy(msg) },
-                    onToolbarEdit = { onToolbarEdit(msg) },
-                    onToolbarPin = { onToolbarPin(msg) },
-                    onToolbarInfo = { onToolbarInfo(msg) },
-                    onToolbarStar = { onToolbarStar(msg) },
-                    onToolbarFavoriteSticker = { onToolbarFavoriteSticker(msg) },
-                    onToolbarSaveMedia = { onToolbarSaveMedia(msg) },
-                    onToolbarDelete = { onToolbarDelete(msg) },
-                )
+                    }
+
+                    ChatMessageItemRow(
+                        msg = msg,
+                        isSearchMatch = inChatSearchQuery.isNotBlank() &&
+                            !msg.isDeleted && msg.text.contains(inChatSearchQuery.trim(), ignoreCase = true),
+                        inChatSearchQuery = inChatSearchQuery,
+                        isSelected = msg.id in selectedMessageIds,
+                        inSelectionMode = selectedMessageIds.isNotEmpty(),
+                        showSingleToolbar = selectedMessagesCount == 1 &&
+                            singleSelectedMessageId == msg.id &&
+                            !msg.isDeleted &&
+                            msg.type != MessageType.BURNED_TRACE &&
+                            msg.attachmentType != AttachmentType.CALL,
+                        placeToolbarAbove = idx >= (messages.size - 2).coerceAtLeast(0),
+                        isJumpHighlighted = highlightedMessageId == msg.id,
+                        isReceiptExpanded = tappedReceiptMsgId == msg.id,
+                        fontScale = fontScale,
+                        isGroup = isGroup,
+                        currentUsername = currentUsername,
+                        customReactionEmojis = customReactionEmojis,
+                        voicePlayer = voicePlayer,
+                        uploadProgress = itemUploadProgress,
+                        onToggleSelect = { onToggleSelect(msg.id) },
+                        onTapBubbleAction = {
+                            if (selectedMessageIds.isNotEmpty()) {
+                                onToggleSelect(msg.id)
+                            } else if (!msg.isDeleted) {
+                                onToggleReceipt(msg.id)
+                            }
+                        },
+                        onSwipeToReply = { onSwipeToReply(msg) },
+                        onToggleEmojiReaction = { emoji -> onToggleEmojiReaction(msg, emoji) },
+                        onOpenPhoto = onOpenPhoto,
+                        onOpenVideo = onOpenVideo,
+                        onOpenFile = onOpenFile,
+                        onJumpToReply = onJumpToReply,
+                        onVoicePlayStarted = onVoicePlayStarted,
+                        onViewOnceTap = { onViewOnceTap(msg) },
+                        onFavoriteSticker = { onFavoriteSticker(msg) },
+                        onCallBack = onCallBack,
+                        onToolbarReact = { emoji -> onToolbarReact(msg, emoji) },
+                        onOpenEditReactions = onOpenEditReactions,
+                        onToolbarReply = { onToolbarReply(msg) },
+                        onToolbarCopy = { onToolbarCopy(msg) },
+                        onToolbarEdit = { onToolbarEdit(msg) },
+                        onToolbarPin = { onToolbarPin(msg) },
+                        onToolbarInfo = { onToolbarInfo(msg) },
+                        onToolbarStar = { onToolbarStar(msg) },
+                        onToolbarFavoriteSticker = { onToolbarFavoriteSticker(msg) },
+                        onToolbarSaveMedia = { onToolbarSaveMedia(msg) },
+                        onToolbarDelete = { onToolbarDelete(msg) },
+                    )
+                }
             }
 
             if (isContactTyping) {
                 item { TypingIndicatorRow() }
             }
         }
+
+        AnimatedVisibility(
+            visible = showFloatingDate && topVisibleDateLabel.isNotBlank(),
+            enter = fadeIn(animationSpec = tween(140)),
+            exit = fadeOut(animationSpec = tween(260)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 10.dp),
+        ) {
+            ChatDatePill(
+                label = topVisibleDateLabel,
+                isFloating = true,
+                modifier = Modifier.testTag("chat_floating_date_indicator"),
+            )
+        }
+    }
+}
+
+private fun resolveMessageTimestamp(msg: MothMessage): Long {
+    return when {
+        msg.timestamp > 0L -> msg.timestamp
+        msg.sentAt > 0L -> msg.sentAt
+        else -> 0L
+    }
+}
+
+private fun chatLocalDate(timestampMs: Long): LocalDate {
+    return Instant.ofEpochMilli(timestampMs)
+        .atZone(ZoneId.systemDefault())
+        .toLocalDate()
+}
+
+private val CHAT_SAME_YEAR_DATE_FMT: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d", Locale.US)
+private val CHAT_OTHER_YEAR_DATE_FMT: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US)
+
+private fun formatChatDayLabel(date: LocalDate): String {
+    val today = LocalDate.now(ZoneId.systemDefault())
+    val daysDiff = ChronoUnit.DAYS.between(date, today)
+    return when {
+        daysDiff == 0L -> "today"
+        daysDiff == 1L -> "yesterday"
+        daysDiff in 2L..6L -> date.dayOfWeek.name.lowercase(Locale.US)
+        date.year == today.year -> date.format(CHAT_SAME_YEAR_DATE_FMT).lowercase(Locale.US)
+        else -> date.format(CHAT_OTHER_YEAR_DATE_FMT).lowercase(Locale.US)
+    }
+}
+
+@Composable
+private fun ChatDatePill(
+    label: String,
+    isFloating: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    SteppedBox(
+        modifier = modifier,
+        backgroundColor = if (isFloating) MothHeaderBg.copy(alpha = 0.95f) else TheirBubbleFill.copy(alpha = 0.88f),
+        borderColor = if (isFloating) LanternAmber.copy(alpha = 0.72f) else TheirBubbleBorder,
+        cutSize = 3.dp,
+        borderWidth = 1.dp,
+    ) {
+        Text(
+            text = label,
+            fontFamily = PixelifySans,
+            fontWeight = if (isFloating) FontWeight.Bold else FontWeight.Medium,
+            fontSize = 11.sp,
+            color = if (isFloating) LanternAmber else MutedText,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+        )
     }
 }
 
@@ -736,6 +867,7 @@ internal fun ChatMessageItemRow(
     currentUsername: String,
     customReactionEmojis: List<String>,
     voicePlayer: VoiceNotePlayer,
+    uploadProgress: Float? = null,
     onToggleSelect: () -> Unit,
     onTapBubbleAction: () -> Unit,
     onSwipeToReply: () -> Unit,
@@ -811,6 +943,7 @@ internal fun ChatMessageItemRow(
                         isReceiptExpanded = isReceiptExpanded,
                         highlightQuery = if (isSearchMatch) inChatSearchQuery.trim() else "",
                         isJumpHighlighted = isJumpHighlighted,
+                        uploadProgress = uploadProgress,
                         onTapBubble = onTapBubbleAction,
                         onLongPress = onToggleSelect,
                         onToggleEmojiReaction = onToggleEmojiReaction,
@@ -827,6 +960,7 @@ internal fun ChatMessageItemRow(
                         message = msg,
                         isReceiptExpanded = isReceiptExpanded,
                         isJumpHighlighted = isJumpHighlighted,
+                        uploadProgress = uploadProgress,
                         onTapCard = onViewOnceTap,
                         onLongPress = onToggleSelect,
                     )
@@ -847,6 +981,7 @@ internal fun ChatMessageItemRow(
                         isReceiptExpanded = isReceiptExpanded,
                         highlightQuery = if (isSearchMatch) inChatSearchQuery.trim() else "",
                         isJumpHighlighted = isJumpHighlighted,
+                        uploadProgress = uploadProgress,
                         onTapBubble = onTapBubbleAction,
                         onLongPress = onToggleSelect,
                         onToggleEmojiReaction = onToggleEmojiReaction,

@@ -14,7 +14,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -22,6 +26,9 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.chatapp.ui.theme.*
 import java.io.File
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Pixel Lantern Sprite: matches the header and avatar lanterns in the screenshots.
@@ -1077,25 +1084,31 @@ fun PixelStarIcon(
     modifier: Modifier = Modifier,
 ) {
     Canvas(modifier = modifier.size(16.dp)) {
-        val u = size.width / 10f
+        val minDim = size.minDimension
+        val cx = size.width / 2f
+        val cy = size.height / 2f + minDim * 0.03f
+        val outerR = minDim * 0.45f
+        val innerR = outerR * 0.41f
+        val path = Path()
+        for (i in 0 until 10) {
+            val angle = -PI / 2.0 + i * (PI / 5.0)
+            val rad = if (i % 2 == 0) outerR else innerR
+            val px = cx + (cos(angle) * rad).toFloat()
+            val py = cy + (sin(angle) * rad).toFloat()
+            if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+        }
+        path.close()
         if (filled) {
-            drawRect(tint, Offset(4.4f * u, 1.0f * u), Size(1.2f * u, 8.0f * u))
-            drawRect(tint, Offset(3.4f * u, 2.5f * u), Size(3.2f * u, 5.0f * u))
-            drawRect(tint, Offset(1.0f * u, 3.6f * u), Size(8.0f * u, 1.6f * u))
-            drawRect(tint, Offset(2.0f * u, 5.0f * u), Size(6.0f * u, 1.5f * u))
-            drawRect(tint, Offset(2.2f * u, 6.5f * u), Size(1.8f * u, 2.0f * u))
-            drawRect(tint, Offset(6.0f * u, 6.5f * u), Size(1.8f * u, 2.0f * u))
+            drawPath(path = path, color = tint, style = Fill)
         } else {
-            drawRect(tint, Offset(4.4f * u, 1.0f * u), Size(1.2f * u, 1.5f * u))
-            drawRect(tint, Offset(3.4f * u, 2.5f * u), Size(1.0f * u, 1.2f * u))
-            drawRect(tint, Offset(5.6f * u, 2.5f * u), Size(1.0f * u, 1.2f * u))
-            drawRect(tint, Offset(1.0f * u, 3.7f * u), Size(2.6f * u, 1.0f * u))
-            drawRect(tint, Offset(6.4f * u, 3.7f * u), Size(2.6f * u, 1.0f * u))
-            drawRect(tint, Offset(2.0f * u, 4.7f * u), Size(1.2f * u, 1.2f * u))
-            drawRect(tint, Offset(6.8f * u, 4.7f * u), Size(1.2f * u, 1.2f * u))
-            drawRect(tint, Offset(2.2f * u, 5.9f * u), Size(1.1f * u, 2.6f * u))
-            drawRect(tint, Offset(6.7f * u, 5.9f * u), Size(1.1f * u, 2.6f * u))
-            drawRect(tint, Offset(3.8f * u, 7.0f * u), Size(2.4f * u, 1.0f * u))
+            drawPath(
+                path = path,
+                color = tint,
+                style = Stroke(
+                    width = (minDim * 0.12f).coerceAtLeast(1.4f),
+                    join = StrokeJoin.Miter,
+                ),
+            )
         }
     }
 }

@@ -274,6 +274,7 @@ fun MothNavigationRoot(
     ) { granted ->
         if (granted && mothState.isLoggedIn) {
             MothBackgroundSync.syncState(context)
+            mothState.syncWishNotificationFromState()
         }
     }
 

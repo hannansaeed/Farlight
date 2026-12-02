@@ -14,15 +14,23 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.media.AudioAttributes
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -60,18 +68,41 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.messaging.FirebaseMessaging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.Presentation
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import java.nio.ByteBuffer
+import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -85,7 +116,13 @@ import java.time.temporal.ChronoUnit
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class SafExportRequiredException(
     val fileName: String,
@@ -121,6 +158,7 @@ class MothState(
     private val burnMutex = Mutex()
     private val receiptMutex = Mutex()
     private val markReadMutex = Mutex()
+    private val pendingReceiptMutex = Mutex()
     private val groupKeysCache = ConcurrentHashMap<String, ByteArray>()
 
     var currentUsername by mutableStateOf("")
@@ -162,6 +200,9 @@ class MothState(
         private set
     var notificationPreviewsEnabled by mutableStateOf(prefs.getBoolean(KEY_NOTIF_PREVIEW, true))
         private set
+    var saveMediaByDefault by mutableStateOf(prefs.getBoolean(KEY_SAVE_MEDIA_DEFAULT, false))
+        private set
+    private val saveMediaOverrides = mutableStateMapOf<String, Boolean>()
 
     var conversations by mutableStateOf<List<MothConversation>>(emptyList())
     var allStarredMessages by mutableStateOf<List<StarredMessageItem>>(emptyList())
@@ -175,6 +216,8 @@ class MothState(
     var callLogs by mutableStateOf<List<MothCallLog>>(emptyList())
     var activeCall by mutableStateOf<ActiveCallState?>(null)
     val contactOnlineMap = mutableStateMapOf<String, Boolean>()
+    val videoUploadProgressMap = mutableStateMapOf<String, Float>()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     // Fun Hub: Shared Notes, Screentime & Internet TOD Bot
     var sharedNoteTopics by mutableStateOf<List<SharedNoteTopic>>(emptyList())
@@ -184,6 +227,14 @@ class MothState(
     val outgoingScreentimePermissions = mutableStateMapOf<String, ScreentimePermissionEntry>()
     val peerScreentimeSummaries = mutableStateMapOf<String, ScreentimeUserSummary>()
     var myScreentimeSummary by mutableStateOf(ScreentimeUserSummary(username = ""))
+    var wishNotifEnabled by mutableStateOf(prefs.getBoolean(KEY_WISH_NOTIF_ENABLED, false))
+        private set
+    var activeWishPair by mutableStateOf<WishPairState?>(null)
+        private set
+    var pendingIncomingWishes by mutableStateOf<List<WishPairState>>(emptyList())
+        private set
+    var pendingOutgoingWish by mutableStateOf<WishPairState?>(null)
+        private set
 
     @Volatile private var volatileActiveChatId: String? = null
     @Volatile private var volatileIsAppInForeground: Boolean = startLiveStreams
@@ -213,6 +264,8 @@ class MothState(
     private var screentimeIncomingListener: ListenerRegistration? = null
     private var screentimeOutgoingListener: ListenerRegistration? = null
     private val screentimeStatsListeners = ConcurrentHashMap<String, ListenerRegistration>()
+    private var wishPairsListener: ListenerRegistration? = null
+    private var pushConfigListener: ListenerRegistration? = null
 
     private val listPresenceListeners = ConcurrentHashMap<String, ListenerRegistration>()
     private val contactPresenceSnapshots = ConcurrentHashMap<String, DocumentSnapshot>()
@@ -235,6 +288,14 @@ class MothState(
         if (!startLiveStreams) {
             isAppInForeground = false
             volatileIsAppInForeground = false
+        } else {
+            globalIsForeground = true
+        }
+        prefs.all.forEach { (k, v) ->
+            if (k.startsWith(KEY_SAVE_MEDIA_USER_PREFIX) && v is Boolean) {
+                val userKey = k.removePrefix(KEY_SAVE_MEDIA_USER_PREFIX).trim().lowercase()
+                if (userKey.isNotBlank()) saveMediaOverrides[userKey] = v
+            }
         }
         val fontOption = AppFontOption.fromId(selectedFontId)
         selectedFontId = fontOption.id
@@ -349,6 +410,36 @@ class MothState(
         prefs.edit().putBoolean(KEY_NOTIF_PREVIEW, enabled).apply()
     }
 
+    fun updateSaveMediaByDefault(enabled: Boolean) {
+        saveMediaByDefault = enabled
+        prefs.edit().putBoolean(KEY_SAVE_MEDIA_DEFAULT, enabled).apply()
+    }
+
+    fun getSaveMediaOverrideForUser(username: String): Boolean? {
+        val clean = username.trim().removePrefix("@").lowercase()
+        if (clean.isBlank()) return null
+        return saveMediaOverrides[clean]
+    }
+
+    fun shouldAutoSaveMediaForUser(username: String): Boolean {
+        val clean = username.trim().removePrefix("@").lowercase()
+        if (clean.isBlank() || clean == "support") return false
+        return saveMediaOverrides[clean] ?: saveMediaByDefault
+    }
+
+    fun updateSaveMediaForUser(username: String, enabled: Boolean?) {
+        val clean = username.trim().removePrefix("@").lowercase()
+        if (clean.isBlank() || clean == "support") return
+        val key = "$KEY_SAVE_MEDIA_USER_PREFIX$clean"
+        if (enabled == null) {
+            saveMediaOverrides.remove(clean)
+            prefs.edit().remove(key).apply()
+        } else {
+            saveMediaOverrides[clean] = enabled
+            prefs.edit().putBoolean(key, enabled).apply()
+        }
+    }
+
     fun enableAppLock(pin: String): Boolean {
         val clean = pin.trim()
         if (clean.length != 4 || !clean.all { it.isDigit() }) return false
@@ -374,6 +465,20 @@ class MothState(
         val storedHash = prefs.getString(KEY_APP_LOCK_PIN_HASH, null) ?: return true
         return if (sha256(pin.trim()) == storedHash) {
             isAppLocked = false
+            val owner = currentUsername
+            val openChat = volatileActiveChatId ?: activeChatId
+            if (owner.isNotBlank() && isAppInForeground && !openChat.isNullOrBlank()) {
+                ioScope.launch {
+                    val targetConv = mothDao.getChat(openChat)
+                    val peer = targetConv?.otherUsername?.lowercase()
+                        ?: globalOpenChatPeer?.takeIf { it.isNotBlank() }
+                        ?: openChat.substringAfter("::", openChat).lowercase()
+                    mothDao.markChatRead(openChat)
+                    targetConv?.let { syncChatToCloud(it.copy(unreadCount = 0)) }
+                    markIncomingMessagesAsRead(owner, openChat, peer, targetConv?.isGroup == true)
+                    flushPendingReceipts(owner)
+                }
+            }
             true
         } else {
             false
@@ -432,7 +537,7 @@ class MothState(
                 cancelNotificationForTarget(openChat.orEmpty(), openPeer.orEmpty())
             }
             if (user.isNotBlank()) {
-                if (!openChat.isNullOrBlank()) {
+                if (!openChat.isNullOrBlank() && !isAppLocked) {
                     ioScope.launch {
                         val targetConv = mothDao.getChat(openChat)
                         val peer = targetConv?.otherUsername?.lowercase()
@@ -443,6 +548,7 @@ class MothState(
                         markIncomingMessagesAsRead(user, openChat, peer, targetConv?.isGroup == true)
                     }
                 }
+                ioScope.launch { flushPendingReceipts(user) }
                 refreshMyScreentimeAndPublish()
             }
         }
@@ -882,6 +988,8 @@ class MothState(
         screentimeOutgoingListener?.remove(); screentimeOutgoingListener = null
         screentimeStatsListeners.values.forEach { it.remove() }
         screentimeStatsListeners.clear()
+        wishPairsListener?.remove(); wishPairsListener = null
+        pushConfigListener?.remove(); pushConfigListener = null
         listPresenceListeners.values.forEach { it.remove() }
         listPresenceListeners.clear()
     }
@@ -963,6 +1071,10 @@ class MothState(
         incomingScreentimeRequests = emptyList()
         outgoingScreentimePermissions.clear()
         peerScreentimeSummaries.clear()
+        activeWishPair = null
+        pendingIncomingWishes = emptyList()
+        pendingOutgoingWish = null
+        cancelWishPersistentNotification(appContext)
     }
 
     private fun startSessionStreams(username: String) {
@@ -990,6 +1102,7 @@ class MothState(
             processBurningMessages(username)
             cleanupStaleTypingDocs(username)
             cleanupOrphanedLocalFiles(username)
+            flushPendingReceipts(username)
         }
 
         // Own profile sync
@@ -1316,8 +1429,10 @@ class MothState(
                     if (!globalProcessingRelayIds.add(docId)) continue
                     ioScope.launch {
                         try {
-                            handleIncomingRelayDoc(username, doc, allowHeadless = false)
-                            doc.reference.delete().await()
+                            val handled = handleIncomingRelayDoc(username, doc, allowHeadless = false)
+                            if (handled) {
+                                doc.reference.delete().await()
+                            }
                         } catch (_: Exception) {
                         } finally {
                             globalProcessingRelayIds.remove(docId)
@@ -1327,19 +1442,31 @@ class MothState(
             }
 
         startScreentimeListeners(username)
+        startWishListeners(username)
+        pushConfigListener?.remove()
+        pushConfigListener = db.collection("app_config").document("push")
+            .addSnapshotListener { doc, _ ->
+                if (doc == null || !doc.exists()) return@addSnapshotListener
+                val url = (doc.getString("relayUrl") ?: doc.getString("url")).orEmpty().trim()
+                if (url.startsWith("https://") || url.startsWith("http://")) {
+                    prefs.edit().putString(KEY_PUSH_RELAY_URL, url).apply()
+                } else if (url.isBlank()) {
+                    prefs.edit().remove(KEY_PUSH_RELAY_URL).apply()
+                }
+            }
     }
 
     private suspend fun handleIncomingRelayDoc(
         username: String,
         doc: DocumentSnapshot,
         allowHeadless: Boolean = false,
-    ) {
-        if (currentUsername != username) return
-        if (!allowHeadless && globalActiveInstanceId != instanceToken) return
-        if (allowHeadless && globalActiveInstanceId != null) return
+    ): Boolean {
+        if (currentUsername != username) return false
+        if (!allowHeadless && globalActiveInstanceId != instanceToken) return false
+        if (allowHeadless && isUiForegroundFor(username)) return false
         val recipient = doc.getString("recipientUsername")?.trim()?.lowercase().orEmpty()
         val sender = doc.getString("senderUsername")?.trim()?.lowercase().orEmpty()
-        if (recipient != username || sender.isBlank() || sender.equals(username, ignoreCase = true)) return
+        if (recipient != username || sender.isBlank() || sender.equals(username, ignoreCase = true)) return true
 
         // Cache sender public key if included
         val senderPubKey = doc.getString("senderPublicKey")
@@ -1354,11 +1481,11 @@ class MothState(
 
         when (relayKind) {
             "REACTION" -> {
-                val targetMsgId = doc.getString("targetMsgId") ?: return
-                val emoji = doc.getString("emoji") ?: return
+                val targetMsgId = doc.getString("targetMsgId") ?: return true
+                val emoji = doc.getString("emoji") ?: return true
                 val add = doc.getBoolean("add") ?: true
                 val localId = localMsgIdFor(username, targetMsgId)
-                val msg = mothDao.getMessage(localId) ?: return
+                val msg = mothDao.getMessage(localId) ?: return true
                 val updatedMap = parseReactionsJson(msg.reactionsJson).toMutableMap()
                 val users = updatedMap[emoji]?.toMutableList() ?: mutableListOf()
                 if (add) {
@@ -1370,19 +1497,19 @@ class MothState(
                 }
                 val (count, hasMine) = computeReactionSummary(updatedMap, username)
                 mothDao.updateReactions(localId, count, hasMine, serializeReactionsJson(updatedMap))
-                return
+                return true
             }
 
             "EDIT" -> {
-                val targetMsgId = doc.getString("targetMsgId") ?: return
+                val targetMsgId = doc.getString("targetMsgId") ?: return true
                 val newText = decryptRelayText(doc, sender, groupId)
                 val localId = localMsgIdFor(username, targetMsgId)
                 mothDao.updateMessageEdited(localId, newText)
-                return
+                return true
             }
 
             "REVOKE" -> {
-                val targetMsgId = doc.getString("targetMsgId") ?: return
+                val targetMsgId = doc.getString("targetMsgId") ?: return true
                 val localId = localMsgIdFor(username, targetMsgId)
                 val existing = mothDao.getMessage(localId)
                 if (!existing?.attachmentLocalPath.isNullOrBlank()) {
@@ -1392,27 +1519,27 @@ class MothState(
                     } catch (_: Exception) {}
                 }
                 mothDao.markMessageDeleted(localId)
-                return
+                return true
             }
 
             "PIN" -> {
-                val targetMsgId = doc.getString("targetMsgId") ?: return
+                val targetMsgId = doc.getString("targetMsgId") ?: return true
                 val pinned = doc.getBoolean("pinned") ?: true
                 mothDao.updateMessagePinned(localMsgIdFor(username, targetMsgId), pinned)
-                return
+                return true
             }
 
             "VIEW_ONCE_OPENED" -> {
-                val targetMsgId = doc.getString("targetMsgId") ?: return
+                val targetMsgId = doc.getString("targetMsgId") ?: return true
                 burnLocalViewOnceAndCleanup(username, targetMsgId)
-                return
+                return true
             }
 
             "RECEIPT" -> {
-                val statusStr = doc.getString("receiptStatus") ?: return
+                val statusStr = doc.getString("receiptStatus") ?: return true
                 val receiptAt = doc.getLong("receiptAt") ?: System.currentTimeMillis()
                 val ids = (doc.get("targetMsgIds") as? List<*>)?.filterIsInstance<String>().orEmpty()
-                val newStatus = try { MessageStatus.valueOf(statusStr) } catch (_: Exception) { return }
+                val newStatus = try { MessageStatus.valueOf(statusStr) } catch (_: Exception) { return true }
                 receiptMutex.withLock {
                     for (targetId in ids) {
                         val localId = localMsgIdFor(username, targetId)
@@ -1420,12 +1547,15 @@ class MothState(
                         val currentRank = statusRank(existing.status)
                         val targetRank = statusRank(newStatus.name)
                         if (targetRank > currentRank) {
+                            val safeReceiptAt = maxOf(receiptAt, existing.sentAt)
                             val deliveredMs = when {
-                                newStatus == MessageStatus.DELIVERED -> receiptAt
-                                newStatus == MessageStatus.READ && existing.deliveredAt <= 0L -> receiptAt
+                                newStatus == MessageStatus.DELIVERED -> safeReceiptAt
+                                newStatus == MessageStatus.READ && existing.deliveredAt <= 0L -> safeReceiptAt
                                 else -> 0L
                             }
-                            val readMs = if (newStatus == MessageStatus.READ) receiptAt else 0L
+                            val readMs = if (newStatus == MessageStatus.READ) {
+                                maxOf(safeReceiptAt, existing.deliveredAt)
+                            } else 0L
                             mothDao.updateMessageStatus(
                                 localId = localId,
                                 status = newStatus.name,
@@ -1435,15 +1565,21 @@ class MothState(
                         }
                     }
                 }
-                return
+                return true
             }
 
             "VOICE_LISTENED" -> {
-                val targetMsgId = doc.getString("targetMsgId") ?: return
+                val targetMsgId = doc.getString("targetMsgId") ?: return true
                 val listenedAt = doc.getLong("listenedAt") ?: System.currentTimeMillis()
                 val localId = localMsgIdFor(username, targetMsgId)
-                mothDao.updateMessageListened(localId, listenedAt)
-                return
+                val existing = mothDao.getMessage(localId)
+                val safeListenedAt = if (existing != null) {
+                    maxOf(listenedAt, existing.sentAt, existing.deliveredAt)
+                } else {
+                    listenedAt
+                }
+                mothDao.updateMessageListened(localId, safeListenedAt)
+                return true
             }
 
             "MISSED_CALL" -> {
@@ -1473,7 +1609,7 @@ class MothState(
                         )
                     }
                 }
-                return
+                return true
             }
         }
 
@@ -1490,6 +1626,9 @@ class MothState(
         val attachmentName = doc.getString("attachmentName")
         val attachmentCipherB64 = doc.getString("attachmentCiphertext")
         val attachmentPlainB64 = doc.getString("attachmentBase64")
+        val attachmentBlobId = doc.getString("attachmentBlobId")
+        val attachmentChunkCount = (doc.getLong("attachmentChunkCount") ?: 0L).toInt()
+        val attachmentBlobEncrypted = doc.getBoolean("attachmentBlobEncrypted") ?: false
         val attachmentMime = doc.getString("attachmentMimeType")
         val attachmentSize = doc.getLong("attachmentSizeBytes") ?: 0L
         val audioDurationSec = (doc.getLong("audioDurationSec") ?: 0L).toInt()
@@ -1499,16 +1638,33 @@ class MothState(
         val isForwarded = doc.getBoolean("isForwarded") ?: false
 
         var savedLocalPath: String? = null
-        val decodedAttBytes: ByteArray? = when {
-            !attachmentCipherB64.isNullOrBlank() -> decryptRelayBytes(attachmentCipherB64, sender, groupId)
-            !attachmentPlainB64.isNullOrBlank() -> Base64.decode(attachmentPlainB64, Base64.NO_WRAP)
-            else -> null
-        }
-        if (decodedAttBytes != null) {
+        if (!attachmentBlobId.isNullOrBlank() && attachmentChunkCount > 0) {
             val safeName = sanitizeFilename(attachmentName ?: "attachment")
             val targetFile = File(mediaDir, "${msgId}_$safeName")
-            targetFile.writeBytes(decodedAttBytes)
+            val downloaded = downloadRelayAttachmentChunks(
+                blobId = attachmentBlobId,
+                chunkCount = attachmentChunkCount,
+                encrypted = attachmentBlobEncrypted,
+                sender = sender,
+                groupId = groupId,
+                destFile = targetFile,
+            )
+            if (!downloaded) {
+                return false
+            }
             savedLocalPath = targetFile.absolutePath
+        } else {
+            val decodedAttBytes: ByteArray? = when {
+                !attachmentCipherB64.isNullOrBlank() -> decryptRelayBytes(attachmentCipherB64, sender, groupId)
+                !attachmentPlainB64.isNullOrBlank() -> Base64.decode(attachmentPlainB64, Base64.NO_WRAP)
+                else -> null
+            }
+            if (decodedAttBytes != null) {
+                val safeName = sanitizeFilename(attachmentName ?: "attachment")
+                val targetFile = File(mediaDir, "${msgId}_$safeName")
+                targetFile.writeBytes(decodedAttBytes)
+                savedLocalPath = targetFile.absolutePath
+            }
         }
 
         val chatId = if (groupId != null) chatIdFor(username, groupId) else chatIdFor(username, sender)
@@ -1595,14 +1751,32 @@ class MothState(
                 }
             }
 
+            val parsedAttType = attachmentType?.let {
+                try { AttachmentType.valueOf(it) } catch (_: Exception) { null }
+            }
+            if (msgType == MessageType.REGULAR &&
+                savedLocalPath != null &&
+                (parsedAttType == AttachmentType.PHOTO || parsedAttType == AttachmentType.VIDEO || parsedAttType == AttachmentType.FILE) &&
+                shouldAutoSaveMediaForUser(sender)
+            ) {
+                runCatching {
+                    saveMediaToDevice(
+                        localPath = savedLocalPath,
+                        attachmentType = parsedAttType,
+                        mimeType = attachmentMime,
+                        fileName = attachmentName,
+                    )
+                }
+            }
+
             // Send DELIVERED receipt (or READ if currently open & read receipts enabled)
-            if (groupId == null && sender != "support") {
+            if (sender != "support") {
                 val receiptStatus = if (isCurrentlyOpen && !disableReadReceipts) {
                     MessageStatus.READ
                 } else {
                     MessageStatus.DELIVERED
                 }
-                sendReceiptRelay(username, sender, listOf(msgId), receiptStatus)
+                sendReceiptRelay(username, sender, listOf(msgId), receiptStatus, receivedAt)
             }
 
             val openNow = isChatCurrentlyOpen(chatId, groupId ?: sender)
@@ -1625,6 +1799,7 @@ class MothState(
                 )
             }
         }
+        return true
     }
 
     // -------------------------------------------------------------------------
@@ -1722,6 +1897,70 @@ class MothState(
         }
     }
 
+    private suspend fun downloadRelayAttachmentChunks(
+        blobId: String,
+        chunkCount: Int,
+        encrypted: Boolean,
+        sender: String,
+        groupId: String?,
+        destFile: File,
+    ): Boolean {
+        return try {
+            val tmpFile = File(destFile.parentFile, "${destFile.name}.part")
+            if (tmpFile.exists()) tmpFile.delete()
+            val chunksRef = db.collection("relay_media").document(blobId).collection("chunks")
+            tmpFile.outputStream().buffered().use { out ->
+                var batchStart = 0
+                while (batchStart < chunkCount) {
+                    val batchEnd = minOf(batchStart + 4, chunkCount)
+                    val docs = coroutineScope {
+                        (batchStart until batchEnd).map { idx ->
+                            async(Dispatchers.IO) {
+                                chunksRef.document(idx.toString()).get().await()
+                            }
+                        }.awaitAll()
+                    }
+                    for (chunkDoc in docs) {
+                        if (!chunkDoc.exists()) {
+                            tmpFile.delete()
+                            return false
+                        }
+                        val encoded = chunkDoc.getString("data") ?: run {
+                            tmpFile.delete()
+                            return false
+                        }
+                        val chunkBytes = if (encrypted) {
+                            decryptRelayBytes(encoded, sender, groupId) ?: run {
+                                tmpFile.delete()
+                                return false
+                            }
+                        } else {
+                            Base64.decode(encoded, Base64.NO_WRAP)
+                        }
+                        out.write(chunkBytes)
+                    }
+                    batchStart = batchEnd
+                }
+            }
+            if (destFile.exists()) destFile.delete()
+            if (!tmpFile.renameTo(destFile)) {
+                tmpFile.copyTo(destFile, overwrite = true)
+                tmpFile.delete()
+            }
+            // Cleanup consumed chunks in background
+            ioScope.launch {
+                for (idx in 0 until chunkCount) {
+                    runCatching { chunksRef.document(idx.toString()).delete().await() }
+                }
+                runCatching { db.collection("relay_media").document(blobId).delete().await() }
+            }
+            true
+        } catch (_: Exception) {
+            runCatching { destFile.delete() }
+            false
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Contact Avatars, Notifications & Burning Ticker
     // -------------------------------------------------------------------------
@@ -1768,13 +2007,14 @@ class MothState(
         }
         cancelNotificationForTarget(chatId, cleanPeer)
         val owner = currentUsername
-        if (owner.isNotBlank() && isAppInForeground) {
+        if (owner.isNotBlank() && isAppInForeground && !isAppLocked) {
             ioScope.launch {
                 val targetConv = mothDao.getChat(chatId)
                 val otherUser = targetConv?.otherUsername?.lowercase()
                     ?: cleanPeer.ifBlank { chatId.substringAfter("::", chatId).lowercase() }
                 mothDao.markChatRead(chatId)
                 markIncomingMessagesAsRead(owner, chatId, otherUser, targetConv?.isGroup == true)
+                flushPendingReceipts(owner)
             }
         }
     }
@@ -1787,8 +2027,8 @@ class MothState(
     }
 
     private fun isChatCurrentlyOpen(chatId: String, targetOrSender: String): Boolean {
-        if (!volatileIsAppInForeground && !isAppInForeground && !globalIsForeground) return false
-        if (!isAppInForeground && !globalIsForeground) return false
+        if (isAppLocked) return false
+        if (!volatileIsAppInForeground || !isAppInForeground || !globalIsForeground) return false
         val openId = volatileActiveChatId ?: activeChatId ?: globalOpenChatId
         if (!openId.isNullOrBlank()) {
             if (openId.equals(chatId, ignoreCase = true)) return true
@@ -2178,7 +2418,10 @@ class MothState(
             processBurningMessages(owner)
             mothDao.markChatRead(chatId)
             mothDao.getChat(chatId)?.let { syncChatToCloud(it.copy(unreadCount = 0)) }
-            markIncomingMessagesAsRead(owner, chatId, otherUser, target?.isGroup == true)
+            if (!isAppLocked) {
+                markIncomingMessagesAsRead(owner, chatId, otherUser, target?.isGroup == true)
+            }
+            flushPendingReceipts(owner)
         }
     }
 
@@ -2200,16 +2443,79 @@ class MothState(
                     readAt = now,
                 )
             }
-            val cleanOther = otherUser.trim().removePrefix("@").lowercase()
-            if (!isGroup && cleanOther.isNotBlank() && cleanOther != "support" && !disableReadReceipts) {
-                sendReceiptRelay(owner, cleanOther, unreadIncoming.map { it.id }, MessageStatus.READ)
+            if (!disableReadReceipts) {
+                val bySender = unreadIncoming.groupBy { m ->
+                    val s = m.senderUsername.trim().removePrefix("@").lowercase()
+                    if (s.isNotBlank()) s else otherUser.trim().removePrefix("@").lowercase()
+                }
+                bySender.forEach { (recipient, senderMsgs) ->
+                    if (recipient.isNotBlank() && recipient != "support" && !recipient.equals(owner, ignoreCase = true)) {
+                        sendReceiptRelay(owner, recipient, senderMsgs.map { it.id }, MessageStatus.READ, now)
+                    }
+                }
             }
         }
     }
 
-    private suspend fun sendReceiptRelay(sender: String, recipient: String, targetMsgIds: List<String>, status: MessageStatus) {
-        if (targetMsgIds.isEmpty() || recipient == "support") return
-        try {
+    private suspend fun sendReceiptRelay(
+        sender: String,
+        recipient: String,
+        targetMsgIds: List<String>,
+        status: MessageStatus,
+        receiptAt: Long = System.currentTimeMillis(),
+    ) {
+        val cleanRecipient = recipient.trim().removePrefix("@").lowercase()
+        val distinctIds = targetMsgIds.distinct().filter { it.isNotBlank() }
+        if (distinctIds.isEmpty() || cleanRecipient.isBlank() || cleanRecipient == "support") return
+
+        enqueuePendingReceipts(
+            owner = sender,
+            recipient = cleanRecipient,
+            targetMsgIds = distinctIds,
+            statusName = status.name,
+            atMs = receiptAt,
+        )
+        val sent = trySendReceiptDoc(sender, cleanRecipient, distinctIds, status, receiptAt)
+        if (sent) {
+            removePendingReceipts(
+                owner = sender,
+                recipient = cleanRecipient,
+                targetMsgIds = distinctIds,
+                kind = "RECEIPT",
+                maxStatusRank = statusRank(status.name),
+            )
+        }
+    }
+
+    private suspend fun sendVoiceListenedRelay(
+        sender: String,
+        recipient: String,
+        targetMsgId: String,
+        listenedAt: Long,
+    ) {
+        val cleanRecipient = recipient.trim().removePrefix("@").lowercase()
+        if (targetMsgId.isBlank() || cleanRecipient.isBlank() || cleanRecipient == "support") return
+        enqueuePendingVoiceListened(sender, cleanRecipient, targetMsgId, listenedAt)
+        val sent = trySendVoiceListenedDoc(sender, cleanRecipient, targetMsgId, listenedAt)
+        if (sent) {
+            removePendingReceipts(
+                owner = sender,
+                recipient = cleanRecipient,
+                targetMsgIds = listOf(targetMsgId),
+                kind = "VOICE_LISTENED",
+                maxStatusRank = Int.MAX_VALUE,
+            )
+        }
+    }
+
+    private suspend fun trySendReceiptDoc(
+        sender: String,
+        recipient: String,
+        targetMsgIds: List<String>,
+        status: MessageStatus,
+        receiptAt: Long,
+    ): Boolean {
+        return try {
             val docId = "rcpt_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(5)}"
             db.collection("relay_messages").document(docId).set(
                 mapOf(
@@ -2218,10 +2524,184 @@ class MothState(
                     "recipientUsername" to recipient,
                     "targetMsgIds" to targetMsgIds,
                     "receiptStatus" to status.name,
-                    "receiptAt" to System.currentTimeMillis(),
+                    "receiptAt" to receiptAt,
                 )
             ).await()
-        } catch (_: Exception) {}
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private suspend fun trySendVoiceListenedDoc(
+        sender: String,
+        recipient: String,
+        targetMsgId: String,
+        listenedAt: Long,
+    ): Boolean {
+        return try {
+            val docId = "vlisten_${targetMsgId}_${recipient}_${listenedAt}"
+            db.collection("relay_messages").document(docId).set(
+                mapOf(
+                    "relayKind" to "VOICE_LISTENED",
+                    "senderUsername" to sender,
+                    "recipientUsername" to recipient,
+                    "targetMsgId" to targetMsgId,
+                    "listenedAt" to listenedAt,
+                )
+            ).await()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private data class PendingReceiptEntry(
+        val kind: String,
+        val owner: String,
+        val recipient: String,
+        val msgId: String,
+        val status: String,
+        val atMs: Long,
+    )
+
+    private fun readPendingReceiptsLocked(): MutableList<PendingReceiptEntry> {
+        val raw = prefs.getString(KEY_PENDING_RECEIPTS, null) ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<PendingReceiptEntry>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val kind = obj.optString("kind", "RECEIPT")
+                val owner = obj.optString("owner").lowercase()
+                val recipient = obj.optString("recipient").lowercase()
+                val msgId = obj.optString("msgId")
+                val status = obj.optString("status", MessageStatus.DELIVERED.name)
+                val atMs = obj.optLong("atMs", System.currentTimeMillis())
+                if (owner.isNotBlank() && recipient.isNotBlank() && msgId.isNotBlank()) {
+                    list.add(PendingReceiptEntry(kind, owner, recipient, msgId, status, atMs))
+                }
+            }
+            list
+        } catch (_: Exception) {
+            mutableListOf()
+        }
+    }
+
+    private fun writePendingReceiptsLocked(entries: List<PendingReceiptEntry>) {
+        if (entries.isEmpty()) {
+            prefs.edit().remove(KEY_PENDING_RECEIPTS).apply()
+            return
+        }
+        val arr = JSONArray()
+        entries.takeLast(400).forEach { e ->
+            arr.put(
+                JSONObject().apply {
+                    put("kind", e.kind)
+                    put("owner", e.owner)
+                    put("recipient", e.recipient)
+                    put("msgId", e.msgId)
+                    put("status", e.status)
+                    put("atMs", e.atMs)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_PENDING_RECEIPTS, arr.toString()).apply()
+    }
+
+    private suspend fun enqueuePendingReceipts(
+        owner: String,
+        recipient: String,
+        targetMsgIds: List<String>,
+        statusName: String,
+        atMs: Long,
+    ) {
+        pendingReceiptMutex.withLock {
+            val list = readPendingReceiptsLocked()
+            val newRank = statusRank(statusName)
+            for (msgId in targetMsgIds) {
+                val existingIdx = list.indexOfFirst {
+                    it.kind == "RECEIPT" && it.owner == owner && it.recipient == recipient && it.msgId == msgId
+                }
+                if (existingIdx >= 0) {
+                    val existing = list[existingIdx]
+                    if (newRank >= statusRank(existing.status)) {
+                        list[existingIdx] = PendingReceiptEntry("RECEIPT", owner, recipient, msgId, statusName, maxOf(atMs, existing.atMs))
+                    }
+                } else {
+                    list.add(PendingReceiptEntry("RECEIPT", owner, recipient, msgId, statusName, atMs))
+                }
+            }
+            writePendingReceiptsLocked(list)
+        }
+    }
+
+    private suspend fun enqueuePendingVoiceListened(
+        owner: String,
+        recipient: String,
+        msgId: String,
+        atMs: Long,
+    ) {
+        pendingReceiptMutex.withLock {
+            val list = readPendingReceiptsLocked()
+            val exists = list.any {
+                it.kind == "VOICE_LISTENED" && it.owner == owner && it.recipient == recipient && it.msgId == msgId
+            }
+            if (!exists) {
+                list.add(PendingReceiptEntry("VOICE_LISTENED", owner, recipient, msgId, MessageStatus.READ.name, atMs))
+                writePendingReceiptsLocked(list)
+            }
+        }
+    }
+
+    private suspend fun removePendingReceipts(
+        owner: String,
+        recipient: String,
+        targetMsgIds: List<String>,
+        kind: String,
+        maxStatusRank: Int,
+    ) {
+        val idSet = targetMsgIds.toSet()
+        pendingReceiptMutex.withLock {
+            val list = readPendingReceiptsLocked()
+            val changed = list.removeAll {
+                it.kind == kind &&
+                    it.owner == owner &&
+                    it.recipient == recipient &&
+                    it.msgId in idSet &&
+                    statusRank(it.status) <= maxStatusRank
+            }
+            if (changed) writePendingReceiptsLocked(list)
+        }
+    }
+
+    private suspend fun flushPendingReceipts(ownerUsername: String) {
+        val owner = ownerUsername.trim().lowercase()
+        if (owner.isBlank()) return
+        val pendingForOwner = pendingReceiptMutex.withLock {
+            readPendingReceiptsLocked().filter { it.owner == owner }
+        }
+        if (pendingForOwner.isEmpty()) return
+
+        // Flush batched RECEIPT entries grouped by (recipient, status)
+        pendingForOwner.filter { it.kind == "RECEIPT" }
+            .groupBy { it.recipient to it.status }
+            .forEach { (pair, entries) ->
+                val (recipient, statusStr) = pair
+                val statusEnum = try { MessageStatus.valueOf(statusStr) } catch (_: Exception) { return@forEach }
+                val ids = entries.map { it.msgId }.distinct()
+                val atMs = entries.maxOfOrNull { it.atMs } ?: System.currentTimeMillis()
+                if (trySendReceiptDoc(owner, recipient, ids, statusEnum, atMs)) {
+                    removePendingReceipts(owner, recipient, ids, "RECEIPT", statusRank(statusEnum.name))
+                }
+            }
+
+        // Flush VOICE_LISTENED entries
+        pendingForOwner.filter { it.kind == "VOICE_LISTENED" }.forEach { entry ->
+            if (trySendVoiceListenedDoc(owner, entry.recipient, entry.msgId, entry.atMs)) {
+                removePendingReceipts(owner, entry.recipient, listOf(entry.msgId), "VOICE_LISTENED", Int.MAX_VALUE)
+            }
+        }
     }
 
     fun closeActiveConversation() {
@@ -2535,10 +3015,13 @@ class MothState(
         val owner = currentUsername
         if (owner.isBlank()) return
         ioScope.launch {
+            val allChats = mothDao.getChatsOnce(owner)
             mothDao.markAllChatsRead(owner)
-            conversations.forEach { conv ->
-                mothDao.getChat(conv.id)?.let { syncChatToCloud(it.copy(unreadCount = 0)) }
+            allChats.forEach { chat ->
+                syncChatToCloud(chat.copy(unreadCount = 0))
+                markIncomingMessagesAsRead(owner, chat.id, chat.otherUsername, chat.isGroup)
             }
+            flushPendingReceipts(owner)
         }
     }
 
@@ -2570,6 +3053,7 @@ class MothState(
             leaveTrace = entity.leaveTrace,
             burnStartAt = entity.burnStartAt,
             time = entity.time,
+            timestamp = entity.timestamp,
             attachmentType = attType,
             attachmentName = entity.attachmentName,
             attachmentLocalPath = entity.attachmentLocalPath,
@@ -2597,7 +3081,7 @@ class MothState(
         localMessagesJob = scope.launch {
             mothDao.observeMessages(ownerUsername, chatId).collect { entities ->
                 activeMessages = entities.map { entity -> mapMessageEntity(entity, ownerUsername) }
-                if (isAppInForeground && activeChatId.equals(chatId, ignoreCase = true)) {
+                if (isAppInForeground && !isAppLocked && activeChatId.equals(chatId, ignoreCase = true)) {
                     val hasUnreadIncoming = entities.any {
                         !it.isDeleted &&
                             !it.senderUsername.equals(ownerUsername, ignoreCase = true) &&
@@ -2660,9 +3144,11 @@ class MothState(
                     rawName else "$rawName.jpg"
             )
 
-            val originalBitmap = appContext.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream)
-            } ?: return@withContext Result.failure(IllegalArgumentException("Unable to read image"))
+            val originalBitmap = decodeOrientedBitmap(appContext, uri, maxDim = 1200)
+                ?: appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream)
+                }
+                ?: return@withContext Result.failure(IllegalArgumentException("Unable to read image"))
 
             val maxDim = 800
             val width = originalBitmap.width
@@ -2714,6 +3200,640 @@ class MothState(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    suspend fun preparePhotoFromFile(path: String, fileName: String): Result<PendingAttachment> = withContext(Dispatchers.IO) {
+        try {
+            val file = File(path)
+            if (!file.exists()) {
+                return@withContext Result.failure(IllegalArgumentException("Photo file missing"))
+            }
+            val cleanName = sanitizeFilename(
+                if (fileName.endsWith(".jpg", true) || fileName.endsWith(".jpeg", true) || fileName.endsWith(".png", true))
+                    fileName else "$fileName.jpg"
+            )
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            var sampleSize = 1
+            while ((bounds.outWidth / sampleSize) > 1200 || (bounds.outHeight / sampleSize) > 1200) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = BitmapFactory.decodeFile(path, decodeOpts)
+                ?: return@withContext Result.failure(IllegalArgumentException("Unable to decode image"))
+
+            val maxDim = 960
+            val scale = if (decoded.width > maxDim || decoded.height > maxDim) {
+                minOf(maxDim.toFloat() / decoded.width, maxDim.toFloat() / decoded.height)
+            } else 1f
+            val scaledBitmap = if (scale < 1f) {
+                Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * scale).toInt().coerceAtLeast(1),
+                    (decoded.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+            } else decoded
+
+            val outStream = ByteArrayOutputStream()
+            var quality = 80
+            scaledBitmap.compress(Bitmap.CompressFormat.JPEG, quality, outStream)
+            while (outStream.size() > MAX_RELAY_ATTACHMENT_BYTES && quality > 25) {
+                outStream.reset()
+                quality -= 12
+                scaledBitmap.compress(Bitmap.CompressFormat.JPEG, quality, outStream)
+            }
+
+            if (scaledBitmap !== decoded) scaledBitmap.recycle()
+            decoded.recycle()
+
+            val bytes = outStream.toByteArray()
+            if (bytes.size > MAX_RELAY_ATTACHMENT_BYTES) {
+                return@withContext Result.failure(IllegalArgumentException("Image exceeds 600 KB relay limit"))
+            }
+            val destFile = File(mediaDir, "sent_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}_$cleanName")
+            destFile.writeBytes(bytes)
+            val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            Result.success(
+                PendingAttachment(
+                    type = AttachmentType.PHOTO,
+                    name = cleanName,
+                    localPath = destFile.absolutePath,
+                    mimeType = "image/jpeg",
+                    sizeBytes = bytes.size.toLong(),
+                    base64Data = base64,
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun stageMediaDrafts(uris: List<Uri>): Result<List<MediaDraftItem>> = withContext(Dispatchers.IO) {
+        if (uris.isEmpty()) return@withContext Result.success(emptyList())
+        try {
+            val staged = mutableListOf<MediaDraftItem>()
+            for ((idx, uri) in uris.withIndex()) {
+                val mime = appContext.contentResolver.getType(uri).orEmpty()
+                val rawName = queryDisplayName(uri) ?: ""
+                val isVideo = mime.startsWith("video/") ||
+                    rawName.endsWith(".mp4", true) ||
+                    rawName.endsWith(".mov", true) ||
+                    rawName.endsWith(".webm", true) ||
+                    rawName.endsWith(".mkv", true) ||
+                    rawName.endsWith(".3gp", true)
+
+                if (isVideo) {
+                    val fileName = sanitizeFilename(
+                        if (rawName.isNotBlank()) rawName else "video_${System.currentTimeMillis()}_$idx.mp4"
+                    )
+                    val destFile = File(mediaDir, "draft_src_${System.currentTimeMillis()}_${idx}_${UUID.randomUUID().toString().take(4)}.mp4")
+                    appContext.contentResolver.openInputStream(uri)?.use { input ->
+                        destFile.outputStream().use { output -> input.copyTo(output) }
+                    } ?: continue
+                    if (!destFile.exists() || destFile.length() == 0L) continue
+
+                    val durationMs = extractVideoDurationMs(destFile.absolutePath)
+                    staged += MediaDraftItem(
+                        id = "draft_${System.currentTimeMillis()}_${idx}_${UUID.randomUUID().toString().take(4)}",
+                        sourcePath = destFile.absolutePath,
+                        type = AttachmentType.VIDEO,
+                        name = fileName,
+                        mimeType = if (mime.startsWith("video/")) mime else "video/mp4",
+                        durationMs = durationMs,
+                        trimStartMs = 0L,
+                        trimEndMs = durationMs,
+                        originalSizeBytes = destFile.length(),
+                    )
+                } else {
+                    val fileName = sanitizeFilename(
+                        when {
+                            rawName.endsWith(".jpg", true) || rawName.endsWith(".jpeg", true) || rawName.endsWith(".png", true) -> rawName
+                            rawName.isNotBlank() -> "$rawName.jpg"
+                            else -> "photo_${System.currentTimeMillis()}_$idx.jpg"
+                        }
+                    )
+                    val bmp = decodeOrientedBitmap(appContext, uri, maxDim = 1600)
+                        ?: appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                        ?: continue
+                    val destFile = File(mediaDir, "draft_src_${System.currentTimeMillis()}_${idx}_${UUID.randomUUID().toString().take(4)}.jpg")
+                    destFile.outputStream().use { out ->
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                    }
+                    bmp.recycle()
+                    staged += MediaDraftItem(
+                        id = "draft_${System.currentTimeMillis()}_${idx}_${UUID.randomUUID().toString().take(4)}",
+                        sourcePath = destFile.absolutePath,
+                        type = AttachmentType.PHOTO,
+                        name = fileName,
+                        mimeType = "image/jpeg",
+                        originalSizeBytes = destFile.length(),
+                    )
+                }
+            }
+            if (staged.isEmpty()) {
+                Result.failure(IllegalArgumentException("Unable to load selected media"))
+            } else {
+                Result.success(staged)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun stageCameraPhotoDraft(uri: Uri): Result<MediaDraftItem> {
+        return stageMediaDrafts(listOf(uri)).mapCatching { list ->
+            list.firstOrNull() ?: throw IllegalArgumentException("Failed to load captured photo")
+        }
+    }
+
+    suspend fun applyPhotoCropAndRotate(
+        sourcePath: String,
+        cropRect: CropRectNorm,
+        rotationQuarterTurns: Int,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val file = File(sourcePath)
+            if (!file.exists()) {
+                return@withContext Result.failure(IllegalArgumentException("Source image missing"))
+            }
+            val base = BitmapFactory.decodeFile(sourcePath)
+                ?: return@withContext Result.failure(IllegalArgumentException("Unable to decode image"))
+            val turns = ((rotationQuarterTurns % 4) + 4) % 4
+            val oriented = if (turns != 0) {
+                val matrix = Matrix().apply { postRotate(turns * 90f) }
+                val rot = Bitmap.createBitmap(base, 0, 0, base.width, base.height, matrix, true)
+                if (rot !== base) base.recycle()
+                rot
+            } else base
+
+            val left = cropRect.left.coerceIn(0f, 0.95f)
+            val top = cropRect.top.coerceIn(0f, 0.95f)
+            val right = cropRect.right.coerceIn(left + 0.05f, 1f)
+            val bottom = cropRect.bottom.coerceIn(top + 0.05f, 1f)
+
+            val srcX = (left * oriented.width).roundToInt().coerceIn(0, oriented.width - 1)
+            val srcY = (top * oriented.height).roundToInt().coerceIn(0, oriented.height - 1)
+            val srcW = ((right - left) * oriented.width).roundToInt().coerceIn(1, oriented.width - srcX)
+            val srcH = ((bottom - top) * oriented.height).roundToInt().coerceIn(1, oriented.height - srcY)
+
+            val cropped = Bitmap.createBitmap(oriented, srcX, srcY, srcW, srcH)
+            if (cropped !== oriented) oriented.recycle()
+
+            val outFile = File(mediaDir, "draft_crop_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}.jpg")
+            outFile.outputStream().use { out ->
+                cropped.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            }
+            cropped.recycle()
+            Result.success(outFile.absolutePath)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun extractVideoDurationMs(videoPath: String): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(videoPath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.coerceAtLeast(500L) ?: 0L
+        } catch (_: Exception) {
+            0L
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    suspend fun extractVideoFilmstripFrames(videoPath: String, frameCount: Int = 8): List<Bitmap> = withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        val frames = mutableListOf<Bitmap>()
+        try {
+            retriever.setDataSource(videoPath)
+            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            if (durMs <= 0L) return@withContext emptyList()
+            val count = frameCount.coerceIn(2, 12)
+            for (i in 0 until count) {
+                val timeUs = ((durMs * i) / count.coerceAtLeast(1)) * 1000L
+                val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (raw != null) {
+                    val thumb = Bitmap.createScaledBitmap(raw, 96, 96, true)
+                    if (thumb !== raw) raw.recycle()
+                    frames += thumb
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { retriever.release() }
+        }
+        frames
+    }
+
+    private fun extractVideoOrientedHeight(videoPath: String): Int {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(videoPath)
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (rot == 90 || rot == 270) w else h
+        } catch (_: Exception) {
+            720
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private suspend fun runMedia3VideoExport(
+        inputPath: String,
+        outputPath: String,
+        startMs: Long,
+        endMs: Long,
+        muteAudio: Boolean,
+        targetHeight: Int?,
+        videoBitrate: Int,
+        onProgress: (Float) -> Unit = {},
+    ): Result<File> = withContext(Dispatchers.Main.immediate) {
+        val outFile = File(outputPath)
+        if (outFile.exists()) outFile.delete()
+        try {
+            withTimeout(45_000L) {
+                suspendCancellableCoroutine { cont ->
+                    val mediaItemBuilder = MediaItem.Builder().setUri(Uri.fromFile(File(inputPath)))
+                    if (endMs > startMs) {
+                        mediaItemBuilder.setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setStartPositionMs(startMs.coerceAtLeast(0L))
+                                .setEndPositionMs(endMs)
+                                .build()
+                        )
+                    }
+                    val effects = if (targetHeight != null && targetHeight > 0) {
+                        Effects(emptyList(), listOf(Presentation.createForHeight(targetHeight)))
+                    } else {
+                        Effects.EMPTY
+                    }
+                    val editedMediaItem = EditedMediaItem.Builder(mediaItemBuilder.build())
+                        .setRemoveAudio(muteAudio)
+                        .setEffects(effects)
+                        .build()
+
+                    val encoderFactory = DefaultEncoderFactory.Builder(appContext)
+                        .setRequestedVideoEncoderSettings(
+                            VideoEncoderSettings.Builder()
+                                .setBitrate(videoBitrate)
+                                .build()
+                        )
+                        .build()
+
+                    var transformer: Transformer? = null
+                    val progressHolder = ProgressHolder()
+                    var pollRunnable: Runnable? = null
+                    val stopPolling = {
+                        pollRunnable?.let { mainHandler.removeCallbacks(it) }
+                    }
+                    val listener = object : Transformer.Listener {
+                        override fun onCompleted(composition: Composition, result: ExportResult) {
+                            stopPolling()
+                            onProgress(1f)
+                            if (cont.isActive) cont.resume(Result.success(outFile))
+                        }
+
+                        override fun onError(composition: Composition, result: ExportResult, exception: ExportException) {
+                            stopPolling()
+                            if (cont.isActive) cont.resume(Result.failure(exception))
+                        }
+                    }
+
+                    try {
+                        transformer = Transformer.Builder(appContext)
+                            .setVideoMimeType(MimeTypes.VIDEO_H264)
+                            .setEncoderFactory(encoderFactory)
+                            .experimentalSetTrimOptimizationEnabled(true)
+                            .addListener(listener)
+                            .build()
+                        pollRunnable = object : Runnable {
+                            override fun run() {
+                                if (!cont.isActive) return
+                                val state = transformer.getProgress(progressHolder)
+                                if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                                    onProgress((progressHolder.progress / 100f).coerceIn(0f, 0.99f))
+                                }
+                                mainHandler.postDelayed(this, 180L)
+                            }
+                        }
+                        cont.invokeOnCancellation {
+                            stopPolling()
+                            runCatching { transformer.cancel() }
+                        }
+                        transformer.start(editedMediaItem, outputPath)
+                        pollRunnable?.let { mainHandler.postDelayed(it, 180L) }
+                    } catch (e: Exception) {
+                        stopPolling()
+                        if (cont.isActive) cont.resume(Result.failure(e))
+                    }
+                }
+            }
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Video export timed out"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun remuxTrimmedVideoLossless(
+        inputPath: String,
+        outputPath: String,
+        startMs: Long,
+        endMs: Long,
+        muteAudio: Boolean,
+    ): Result<File> {
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        return try {
+            extractor.setDataSource(inputPath)
+            val trackIndexMap = mutableMapOf<Int, Int>()
+            muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(inputPath)
+                val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                if (rot in listOf(0, 90, 180, 270)) muxer.setOrientationHint(rot)
+            } catch (_: Exception) {
+            } finally {
+                runCatching { retriever.release() }
+            }
+
+            var maxInputSize = 256 * 1024
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/") || (!muteAudio && mime.startsWith("audio/"))) {
+                    val dstIdx = muxer.addTrack(format)
+                    trackIndexMap[i] = dstIdx
+                    extractor.selectTrack(i)
+                    if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                        maxInputSize = maxOf(maxInputSize, format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                    }
+                }
+            }
+            if (trackIndexMap.isEmpty()) {
+                return Result.failure(IllegalArgumentException("No supported media tracks"))
+            }
+
+            muxer.start()
+            val buffer = ByteBuffer.allocate(maxInputSize)
+            val bufferInfo = MediaCodec.BufferInfo()
+            val startUs = startMs.coerceAtLeast(0L) * 1000L
+            val endUs = if (endMs > startMs) endMs * 1000L else Long.MAX_VALUE
+            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            var baseSampleUs = -1L
+
+            while (true) {
+                bufferInfo.offset = 0
+                bufferInfo.size = extractor.readSampleData(buffer, 0)
+                if (bufferInfo.size < 0) break
+                val sampleTime = extractor.sampleTime
+                if (sampleTime > endUs) break
+                val trackIdx = extractor.sampleTrackIndex
+                val dstTrack = trackIndexMap[trackIdx]
+                if (dstTrack != null) {
+                    if (baseSampleUs < 0L) baseSampleUs = sampleTime
+                    bufferInfo.presentationTimeUs = (sampleTime - baseSampleUs).coerceAtLeast(0L)
+                    bufferInfo.flags = extractor.sampleFlags
+                    muxer.writeSampleData(dstTrack, buffer, bufferInfo)
+                }
+                extractor.advance()
+            }
+            muxer.stop()
+            Result.success(File(outputPath))
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { muxer?.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
+    suspend fun prepareTrimmedVideoAttachment(
+        draft: MediaDraftItem,
+        onProgress: (Float) -> Unit = {},
+    ): Result<PendingAttachment> = withContext(Dispatchers.IO) {
+        try {
+            val srcFile = File(draft.sourcePath)
+            if (!srcFile.exists()) {
+                return@withContext Result.failure(IllegalArgumentException("Video file missing"))
+            }
+            val origSize = srcFile.length()
+            val duration = draft.durationMs.coerceAtLeast(extractVideoDurationMs(draft.sourcePath))
+            val startMs = draft.trimStartMs.coerceAtLeast(0L)
+            val endMs = if (draft.trimEndMs > startMs) draft.trimEndMs else duration
+            val isTrimmed = startMs > 250L || (duration > 0L && endMs < duration - 250L) || draft.muteAudio
+
+            // Only compress if larger than 70 MB (or trimmed output exceeds 70 MB).
+            if (!isTrimmed && origSize in 1L..MAX_VIDEO_SIZE_BYTES) {
+                val destFile = File(mediaDir, "sent_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}_${draft.name}")
+                srcFile.copyTo(destFile, overwrite = true)
+                val inlineB64 = if (origSize <= INLINE_RELAY_THRESHOLD_BYTES) {
+                    Base64.encodeToString(destFile.readBytes(), Base64.NO_WRAP)
+                } else null
+                onProgress(1f)
+                return@withContext Result.success(
+                    PendingAttachment(
+                        type = AttachmentType.VIDEO,
+                        name = draft.name,
+                        localPath = destFile.absolutePath,
+                        mimeType = draft.mimeType,
+                        sizeBytes = destFile.length(),
+                        base64Data = inlineB64,
+                    )
+                )
+            }
+
+            val srcHeight = extractVideoOrientedHeight(draft.sourcePath).coerceAtLeast(480)
+            val clipSec = ((endMs - startMs).coerceAtLeast(1000L)) / 1000.0
+            val estTrimBytes = if (duration > 0L) (origSize.toDouble() * ((endMs - startMs).coerceAtLeast(500L).toDouble() / duration)).toLong() else origSize
+            val needsHeavyCompress = estTrimBytes > MAX_VIDEO_SIZE_BYTES || origSize > MAX_VIDEO_SIZE_BYTES
+
+            val exportedPath = File(mediaDir, "sent_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}_${draft.name}").absolutePath
+
+            var exportRes: Result<File>
+            if (!needsHeavyCompress) {
+                onProgress(0.1f)
+                // Trimmed clip <= 70 MB: fast lossless remux first (instant, 0 quality loss, no codec stall)
+                exportRes = remuxTrimmedVideoLossless(
+                    inputPath = draft.sourcePath,
+                    outputPath = exportedPath,
+                    startMs = startMs,
+                    endMs = endMs,
+                    muteAudio = draft.muteAudio,
+                )
+                val remuxedFile = exportRes.getOrNull()
+                if (exportRes.isFailure || remuxedFile == null || !remuxedFile.exists() || remuxedFile.length() == 0L) {
+                    val keepHeight = if (srcHeight > 1080) 1080 else null
+                    val preserveBitrate = when {
+                        srcHeight >= 1080 -> 5_500_000
+                        srcHeight >= 720 -> 3_500_000
+                        else -> 2_200_000
+                    }
+                    exportRes = runMedia3VideoExport(
+                        inputPath = draft.sourcePath,
+                        outputPath = exportedPath,
+                        startMs = startMs,
+                        endMs = endMs,
+                        muteAudio = draft.muteAudio,
+                        targetHeight = keepHeight,
+                        videoBitrate = preserveBitrate,
+                        onProgress = onProgress,
+                    )
+                }
+            } else {
+                onProgress(0.05f)
+                // Larger than 70 MB: WhatsApp-style HD compression targeting ~55 MB at 720p (or 1080p if fits high bitrate)
+                val targetHeight = if (srcHeight > 720) 720 else null
+                val audioBps = if (draft.muteAudio) 0 else 96_000
+                val totalBudgetBps = ((56.0 * 1024.0 * 1024.0 * 8.0) / clipSec).toInt()
+                var targetBitrate = (totalBudgetBps - audioBps).coerceIn(1_600_000, 4_500_000)
+
+                exportRes = runMedia3VideoExport(
+                    inputPath = draft.sourcePath,
+                    outputPath = exportedPath,
+                    startMs = startMs,
+                    endMs = endMs,
+                    muteAudio = draft.muteAudio,
+                    targetHeight = targetHeight,
+                    videoBitrate = targetBitrate,
+                    onProgress = onProgress,
+                )
+
+                val firstFile = exportRes.getOrNull()
+                if (firstFile != null && firstFile.exists() && firstFile.length() > MAX_VIDEO_SIZE_BYTES) {
+                    val lowerHeight = if (srcHeight > 480) 480 else null
+                    targetBitrate = ((55.0 * 1024.0 * 1024.0 * 8.0) / clipSec).toInt().coerceIn(900_000, 2_200_000)
+                    exportRes = runMedia3VideoExport(
+                        inputPath = draft.sourcePath,
+                        outputPath = exportedPath,
+                        startMs = startMs,
+                        endMs = endMs,
+                        muteAudio = draft.muteAudio,
+                        targetHeight = lowerHeight,
+                        videoBitrate = targetBitrate,
+                        onProgress = onProgress,
+                    )
+                }
+            }
+
+            // If exported file from non-heavy pass exceeded 70 MB, run a WhatsApp 720p pass
+            val passFile = exportRes.getOrNull()
+            if (passFile != null && passFile.exists() && passFile.length() > MAX_VIDEO_SIZE_BYTES) {
+                val targetHeight = if (srcHeight > 720) 720 else null
+                val audioBps = if (draft.muteAudio) 0 else 96_000
+                val totalBudgetBps = ((56.0 * 1024.0 * 1024.0 * 8.0) / clipSec).toInt()
+                val targetBitrate = (totalBudgetBps - audioBps).coerceIn(1_400_000, 4_000_000)
+                exportRes = runMedia3VideoExport(
+                    inputPath = draft.sourcePath,
+                    outputPath = exportedPath,
+                    startMs = startMs,
+                    endMs = endMs,
+                    muteAudio = draft.muteAudio,
+                    targetHeight = targetHeight,
+                    videoBitrate = targetBitrate,
+                    onProgress = onProgress,
+                )
+            }
+
+            val outFile = exportRes.getOrElse { err ->
+                return@withContext Result.failure(
+                    IllegalArgumentException(err.localizedMessage ?: "Failed to trim video")
+                )
+            }
+            if (!outFile.exists() || outFile.length() == 0L) {
+                return@withContext Result.failure(IllegalArgumentException("Trimmed video is empty"))
+            }
+            val finalSize = outFile.length()
+            if (finalSize > MAX_VIDEO_SIZE_BYTES) {
+                outFile.delete()
+                return@withContext Result.failure(
+                    IllegalArgumentException("Video is ${finalSize / (1024 * 1024)} MB (max 70 MB). Trim a shorter clip.")
+                )
+            }
+            val inlineB64 = if (finalSize <= INLINE_RELAY_THRESHOLD_BYTES) {
+                Base64.encodeToString(outFile.readBytes(), Base64.NO_WRAP)
+            } else null
+            Result.success(
+                PendingAttachment(
+                    type = AttachmentType.VIDEO,
+                    name = draft.name,
+                    localPath = outFile.absolutePath,
+                    mimeType = "video/mp4",
+                    sizeBytes = finalSize,
+                    base64Data = inlineB64,
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun cleanupMediaDraftFiles(drafts: List<MediaDraftItem>) {
+        ioScope.launch {
+            drafts.forEach { d ->
+                runCatching {
+                    val src = File(d.sourcePath)
+                    if (src.exists() && src.name.startsWith("draft_")) src.delete()
+                    d.editedPath?.let { ep ->
+                        val ef = File(ep)
+                        if (ef.exists() && ef.name.startsWith("draft_")) ef.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun sendMediaDraftBatch(
+        chatId: String,
+        drafts: List<MediaDraftItem>,
+        replyTo: MothMessage?,
+        onProgress: (sentCount: Int, totalCount: Int, itemProgress: Float?) -> Unit = { _, _, _ -> },
+    ): Result<Int> {
+        if (drafts.isEmpty()) return Result.success(0)
+        ensureBurnMonitorRunning()
+        val prepared = mutableListOf<Pair<MediaDraftItem, PendingAttachment>>()
+        for ((idx, item) in drafts.withIndex()) {
+            onProgress(idx + 1, drafts.size, null)
+            val attRes = when (item.type) {
+                AttachmentType.VIDEO -> prepareTrimmedVideoAttachment(item) { p ->
+                    onProgress(idx + 1, drafts.size, p)
+                }
+                else -> preparePhotoFromFile(item.editedPath ?: item.sourcePath, item.name)
+            }
+            val att = attRes.getOrElse { err ->
+                // Delete any already-generated sent_ files from this aborted batch
+                prepared.forEach { (_, p) -> runCatching { File(p.localPath).delete() } }
+                return Result.failure(err)
+            }
+            prepared += item to att
+        }
+        cleanupMediaDraftFiles(drafts)
+        // Dispatch local message rows & relay/chunk uploads in background ioScope so composer returns to chat immediately
+        ioScope.launch {
+            for ((idx, pair) in prepared.withIndex()) {
+                val (item, att) = pair
+                val msgType = if (item.viewOnce) MessageType.VIEW_ONCE else MessageType.REGULAR
+                dispatchMessageInternal(
+                    chatId = chatId,
+                    rawTrimmed = item.caption.trim(),
+                    type = msgType,
+                    attachment = att,
+                    replyTo = if (idx == 0) replyTo else null,
+                    isForwarded = false,
+                )
+            }
+        }
+        return Result.success(prepared.size)
     }
 
     suspend fun prepareMediaAttachment(uri: Uri): Result<PendingAttachment> = withContext(Dispatchers.IO) {
@@ -3085,7 +4205,12 @@ class MothState(
         }
     }
 
-    fun sendSticker(chatId: String, sticker: MothSticker, asViewOnce: Boolean = false) {
+    fun sendSticker(
+        chatId: String,
+        sticker: MothSticker,
+        asViewOnce: Boolean = false,
+        replyTo: MothMessage? = null,
+    ) {
         ioScope.launch {
             val file = File(sticker.imageLocalPath)
             if (!file.exists()) return@launch
@@ -3108,6 +4233,7 @@ class MothState(
                 text = "",
                 type = if (asViewOnce) MessageType.VIEW_ONCE else MessageType.REGULAR,
                 attachment = attachment,
+                replyTo = replyTo,
             )
         }
     }
@@ -3173,6 +4299,9 @@ class MothState(
             if (chatEntity != null) {
                 syncChatToCloud(chatEntity.copy(unreadCount = 0))
             }
+            val other = chatEntity?.otherUsername?.lowercase() ?: chatId.substringAfter("::", chatId).lowercase()
+            markIncomingMessagesAsRead(owner, chatId, other, chatEntity?.isGroup == true)
+            flushPendingReceipts(owner)
         }
     }
 
@@ -3218,18 +4347,7 @@ class MothState(
 
         updateMyTypingStatus(chatId, false)
 
-        val replyPreview = replyTo?.let {
-            if (it.text.isNotBlank()) it.text.take(60)
-            else when (it.attachmentType) {
-                AttachmentType.PHOTO -> "photo"
-                AttachmentType.VIDEO -> "video"
-                AttachmentType.VOICE -> "voice note"
-                AttachmentType.STICKER -> "sticker"
-                AttachmentType.FILE -> it.attachmentName ?: "file"
-                AttachmentType.CALL -> "voice call"
-                null -> "message"
-            }
-        }
+        val replyPreview = replyTo?.let { formatReplyPreview(it) }
 
         try {
             val chatEntity = mothDao.getChat(chatId)
@@ -3238,6 +4356,7 @@ class MothState(
                 ?: chatId.substringAfter("::", "")
             if (otherUser.isBlank()) return
             val isGroup = chatEntity?.isGroup == true
+            val isSupport = otherUser == "support"
 
             val msgEntity = MothMessageEntity(
                 localId = localMsgIdFor(sender, msgId),
@@ -3263,8 +4382,10 @@ class MothState(
                 replyToSender = replyTo?.senderUsername?.ifBlank { if (replyTo.isMine) sender else otherUser },
                 replyToPreview = replyPreview,
                 isForwarded = isForwarded,
-                status = if (otherUser == "support") MessageStatus.READ.name else MessageStatus.SENDING.name,
+                status = if (isSupport) MessageStatus.READ.name else MessageStatus.SENDING.name,
                 sentAt = now,
+                deliveredAt = if (isSupport) now else 0L,
+                readAt = if (isSupport) now else 0L,
             )
             mothDao.upsertMessage(msgEntity)
 
@@ -3294,19 +4415,68 @@ class MothState(
             mothDao.upsertChat(updatedChat)
             syncChatToCloud(updatedChat)
 
-            if (otherUser == "support") {
-                triggerSupportReply(sender, chatId, attachment != null)
-            } else if (isGroup) {
-                val groupId = chatId.substringAfter("::")
-                val members = jsonArrayToList(chatEntity?.membersJson ?: "[]").filter { it != sender }
-                val groupKey = getOrFetchGroupKey(groupId, members + sender)
-                for (member in members) {
-                    val relayDocId = "${msgId}_${member}"
+            val isVideoUpload = attachment?.type == AttachmentType.VIDEO && otherUser != "support"
+            if (isVideoUpload) {
+                mainHandler.post { videoUploadProgressMap[msgId] = 0.02f }
+            }
+
+            try {
+                if (otherUser == "support") {
+                    triggerSupportReply(sender, chatId, attachment != null)
+                } else if (isGroup) {
+                    val groupId = chatId.substringAfter("::")
+                    val members = jsonArrayToList(chatEntity?.membersJson ?: "[]").filter { it != sender }
+                    val groupKey = getOrFetchGroupKey(groupId, members + sender)
+                    val memberTotal = members.size.coerceAtLeast(1)
+                    for ((mIdx, member) in members.withIndex()) {
+                        val relayDocId = "${msgId}_${member}"
+                        val payload = buildRelayPayload(
+                            msgId = msgId,
+                            sender = sender,
+                            recipient = member,
+                            groupId = groupId,
+                            text = effectiveText,
+                            type = effectiveType,
+                            leaveTrace = leaveTrace,
+                            timeStr = timeStr,
+                            timestamp = now,
+                            attachment = attachment,
+                            replyToId = msgEntity.replyToId,
+                            replyToSender = msgEntity.replyToSender,
+                            replyToPreview = msgEntity.replyToPreview,
+                            isForwarded = isForwarded,
+                            groupKey = groupKey,
+                            blobId = "${msgId}_${member}",
+                            onUploadProgress = { p ->
+                                if (isVideoUpload) {
+                                    val totalFrac = ((mIdx + p.coerceIn(0f, 1f)) / memberTotal.toFloat()).coerceIn(0.02f, 0.99f)
+                                    mainHandler.post {
+                                        if (videoUploadProgressMap.containsKey(msgId)) {
+                                            videoUploadProgressMap[msgId] = totalFrac
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        db.collection("relay_messages").document(relayDocId).set(payload).await()
+                        triggerExternalPushRelayAsync(
+                            appContext,
+                            JSONObject().apply {
+                                put("kind", "MESSAGE")
+                                put("docId", relayDocId)
+                                put("recipient", member)
+                                put("sender", sender)
+                                put("groupId", groupId)
+                            },
+                        )
+                    }
+                    mothDao.updateMessageStatus(msgEntity.localId, MessageStatus.SENT.name, sentAt = System.currentTimeMillis())
+                } else {
                     val payload = buildRelayPayload(
                         msgId = msgId,
                         sender = sender,
-                        recipient = member,
-                        groupId = groupId,
+                        recipient = otherUser,
+                        groupId = null,
                         text = effectiveText,
                         type = effectiveType,
                         leaveTrace = leaveTrace,
@@ -3317,33 +4487,105 @@ class MothState(
                         replyToSender = msgEntity.replyToSender,
                         replyToPreview = msgEntity.replyToPreview,
                         isForwarded = isForwarded,
-                        groupKey = groupKey,
+                        groupKey = null,
+                        blobId = "${msgId}_${otherUser}",
+                        onUploadProgress = { p ->
+                            if (isVideoUpload) {
+                                val clamped = p.coerceIn(0.02f, 0.99f)
+                                mainHandler.post {
+                                    if (videoUploadProgressMap.containsKey(msgId)) {
+                                        videoUploadProgressMap[msgId] = clamped
+                                    }
+                                }
+                            }
+                        },
                     )
-                    db.collection("relay_messages").document(relayDocId).set(payload).await()
+                    db.collection("relay_messages").document(msgId).set(payload).await()
+                    triggerExternalPushRelayAsync(
+                        appContext,
+                        JSONObject().apply {
+                            put("kind", "MESSAGE")
+                            put("docId", msgId)
+                            put("recipient", otherUser)
+                            put("sender", sender)
+                        },
+                    )
+                    mothDao.updateMessageStatus(msgEntity.localId, MessageStatus.SENT.name, sentAt = System.currentTimeMillis())
                 }
-                mothDao.updateMessageStatus(msgEntity.localId, MessageStatus.SENT.name, sentAt = System.currentTimeMillis())
-            } else {
-                val payload = buildRelayPayload(
-                    msgId = msgId,
-                    sender = sender,
-                    recipient = otherUser,
-                    groupId = null,
-                    text = effectiveText,
-                    type = effectiveType,
-                    leaveTrace = leaveTrace,
-                    timeStr = timeStr,
-                    timestamp = now,
-                    attachment = attachment,
-                    replyToId = msgEntity.replyToId,
-                    replyToSender = msgEntity.replyToSender,
-                    replyToPreview = msgEntity.replyToPreview,
-                    isForwarded = isForwarded,
-                    groupKey = null,
-                )
-                db.collection("relay_messages").document(msgId).set(payload).await()
-                mothDao.updateMessageStatus(msgEntity.localId, MessageStatus.SENT.name, sentAt = System.currentTimeMillis())
+                flushPendingReceipts(sender)
+            } finally {
+                if (isVideoUpload) {
+                    mainHandler.post { videoUploadProgressMap.remove(msgId) }
+                }
             }
         } catch (_: Exception) {}
+    }
+
+    private suspend fun uploadRelayAttachmentChunks(
+        blobId: String,
+        file: File,
+        recipient: String,
+        canEncrypt1to1: Boolean,
+        groupKey: ByteArray?,
+        onProgress: (Float) -> Unit = {},
+    ): Int {
+        val totalLen = file.length()
+        if (totalLen <= 0L) return 0
+        val chunksRef = db.collection("relay_media").document(blobId).collection("chunks")
+        val chunkCount = ((totalLen + CHUNK_RELAY_BYTES - 1) / CHUNK_RELAY_BYTES).toInt()
+        val encrypted = groupKey != null || canEncrypt1to1
+        val completedChunks = AtomicInteger(0)
+
+        withContext(Dispatchers.IO) {
+            file.inputStream().buffered().use { input ->
+                val buffer = ByteArray(CHUNK_RELAY_BYTES)
+                var idx = 0
+                val batch = mutableListOf<Pair<Int, ByteArray>>()
+                while (idx < chunkCount) {
+                    var readTotal = 0
+                    while (readTotal < CHUNK_RELAY_BYTES) {
+                        val n = input.read(buffer, readTotal, CHUNK_RELAY_BYTES - readTotal)
+                        if (n <= 0) break
+                        readTotal += n
+                    }
+                    if (readTotal <= 0) break
+                    batch += idx to buffer.copyOf(readTotal)
+                    idx++
+                    if (batch.size >= 4 || idx == chunkCount) {
+                        val toSend = batch.toList()
+                        batch.clear()
+                        coroutineScope {
+                            toSend.map { (chunkIdx, rawBytes) ->
+                                async(Dispatchers.IO) {
+                                    val encoded = when {
+                                        groupKey != null -> Base64.encodeToString(
+                                            crypto.encryptWithGroupKey(groupKey, rawBytes),
+                                            Base64.NO_WRAP,
+                                        )
+                                        canEncrypt1to1 -> Base64.encodeToString(
+                                            crypto.encrypt(recipient, rawBytes),
+                                            Base64.NO_WRAP,
+                                        )
+                                        else -> Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+                                    }
+                                    chunksRef.document(chunkIdx.toString()).set(
+                                        hashMapOf(
+                                            "index" to chunkIdx,
+                                            "data" to encoded,
+                                            "encrypted" to encrypted,
+                                            "createdAt" to FieldValue.serverTimestamp(),
+                                        )
+                                    ).await()
+                                    val done = completedChunks.incrementAndGet()
+                                    onProgress((done.toFloat() / chunkCount.toFloat()).coerceIn(0f, 1f))
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                }
+            }
+        }
+        return chunkCount
     }
 
     private suspend fun buildRelayPayload(
@@ -3362,6 +4604,8 @@ class MothState(
         replyToPreview: String?,
         isForwarded: Boolean,
         groupKey: ByteArray?,
+        blobId: String,
+        onUploadProgress: (Float) -> Unit = {},
     ): HashMap<String, Any> {
         val payload = hashMapOf<String, Any>(
             "relayKind" to "MESSAGE",
@@ -3406,18 +4650,38 @@ class MothState(
             payload["attachmentMimeType"] = attachment.mimeType
             payload["attachmentSizeBytes"] = attachment.sizeBytes
             payload["audioDurationSec"] = attachment.audioDurationSec
-            val b64 = attachment.base64Data
-            if (!b64.isNullOrBlank()) {
-                val raw = Base64.decode(b64, Base64.NO_WRAP)
-                if (groupKey != null) {
-                    val enc = crypto.encryptWithGroupKey(groupKey, raw)
-                    payload["attachmentCiphertext"] = Base64.encodeToString(enc, Base64.NO_WRAP)
-                } else if (canEncrypt1to1) {
-                    val enc = crypto.encrypt(recipient, raw)
-                    payload["attachmentCiphertext"] = Base64.encodeToString(enc, Base64.NO_WRAP)
-                } else {
-                    payload["attachmentBase64"] = b64
+            val attFile = File(attachment.localPath)
+            val useChunked = attFile.exists() && attFile.length() > INLINE_RELAY_THRESHOLD_BYTES
+            if (useChunked) {
+                val chunks = uploadRelayAttachmentChunks(
+                    blobId = blobId,
+                    file = attFile,
+                    recipient = recipient,
+                    canEncrypt1to1 = canEncrypt1to1,
+                    groupKey = groupKey,
+                    onProgress = onUploadProgress,
+                )
+                payload["attachmentBlobId"] = blobId
+                payload["attachmentChunkCount"] = chunks
+                payload["attachmentBlobEncrypted"] = (groupKey != null || canEncrypt1to1)
+            } else {
+                onUploadProgress(0.4f)
+                val b64 = attachment.base64Data ?: if (attFile.exists()) {
+                    Base64.encodeToString(attFile.readBytes(), Base64.NO_WRAP)
+                } else null
+                if (!b64.isNullOrBlank()) {
+                    val raw = Base64.decode(b64, Base64.NO_WRAP)
+                    if (groupKey != null) {
+                        val enc = crypto.encryptWithGroupKey(groupKey, raw)
+                        payload["attachmentCiphertext"] = Base64.encodeToString(enc, Base64.NO_WRAP)
+                    } else if (canEncrypt1to1) {
+                        val enc = crypto.encrypt(recipient, raw)
+                        payload["attachmentCiphertext"] = Base64.encodeToString(enc, Base64.NO_WRAP)
+                    } else {
+                        payload["attachmentBase64"] = b64
+                    }
                 }
+                onUploadProgress(0.85f)
             }
         }
         return payload
@@ -3428,21 +4692,21 @@ class MothState(
             var pending: PendingAttachment? = null
             if (message.attachmentType != null && !message.attachmentLocalPath.isNullOrBlank()) {
                 val srcFile = File(message.attachmentLocalPath)
-                if (srcFile.exists()) {
-                    val bytes = srcFile.readBytes()
-                    if (bytes.size <= MAX_RELAY_ATTACHMENT_BYTES) {
-                        val copyFile = File(mediaDir, "sent_fwd_${System.currentTimeMillis()}_${sanitizeFilename(message.attachmentName ?: "att")}")
-                        copyFile.writeBytes(bytes)
-                        pending = PendingAttachment(
-                            type = message.attachmentType,
-                            name = message.attachmentName ?: "attachment",
-                            localPath = copyFile.absolutePath,
-                            mimeType = message.attachmentMimeType ?: "*/*",
-                            sizeBytes = bytes.size.toLong(),
-                            base64Data = Base64.encodeToString(bytes, Base64.NO_WRAP),
-                            audioDurationSec = message.audioDurationSec,
-                        )
-                    }
+                if (srcFile.exists() && srcFile.length() <= MAX_VIDEO_SIZE_BYTES) {
+                    val copyFile = File(mediaDir, "sent_fwd_${System.currentTimeMillis()}_${sanitizeFilename(message.attachmentName ?: "att")}")
+                    srcFile.copyTo(copyFile, overwrite = true)
+                    val inlineB64 = if (copyFile.length() <= INLINE_RELAY_THRESHOLD_BYTES) {
+                        Base64.encodeToString(copyFile.readBytes(), Base64.NO_WRAP)
+                    } else null
+                    pending = PendingAttachment(
+                        type = message.attachmentType,
+                        name = message.attachmentName ?: "attachment",
+                        localPath = copyFile.absolutePath,
+                        mimeType = message.attachmentMimeType ?: "*/*",
+                        sizeBytes = copyFile.length(),
+                        base64Data = inlineB64,
+                        audioDurationSec = message.audioDurationSec,
+                    )
                 }
             }
             sendMessage(
@@ -3624,18 +4888,7 @@ class MothState(
 
             val sender = message.senderUsername.trim().lowercase()
             if (!disableReadReceipts && sender.isNotBlank() && sender != "support" && sender != owner) {
-                try {
-                    val docId = "vlisten_${message.id}_${sender}_${now}"
-                    db.collection("relay_messages").document(docId).set(
-                        mapOf(
-                            "relayKind" to "VOICE_LISTENED",
-                            "senderUsername" to owner,
-                            "recipientUsername" to sender,
-                            "targetMsgId" to message.id,
-                            "listenedAt" to now,
-                        )
-                    ).await()
-                } catch (_: Exception) {}
+                sendVoiceListenedRelay(owner, sender, message.id, now)
             }
         }
     }
@@ -4233,6 +5486,16 @@ class MothState(
                             "serverCreatedAt" to FieldValue.serverTimestamp(),
                         )
                     ).await()
+                    triggerExternalPushRelayAsync(
+                        appContext,
+                        JSONObject().apply {
+                            put("kind", "CALL")
+                            put("callId", callId)
+                            put("recipient", cleanPeer)
+                            put("sender", me)
+                            put("callType", callType.name)
+                        },
+                    )
                 }
 
                 webRtcManager.startCallerSession(
@@ -4361,6 +5624,17 @@ class MothState(
                             "timestamp" to ts,
                         )
                     ).await()
+                    triggerExternalPushRelayAsync(
+                        appContext,
+                        JSONObject().apply {
+                            put("kind", "MISSED_CALL")
+                            put("docId", missedRelayId)
+                            put("recipient", call.peerUsername.lowercase())
+                            put("sender", me)
+                            put("callId", call.callId)
+                            put("callType", call.callType.name)
+                        },
+                    )
                 } catch (_: Exception) {}
             }
         }
@@ -5023,6 +6297,320 @@ class MothState(
     }
 
     // -------------------------------------------------------------------------
+    // Wish (Single Paired User + Persistent Notification)
+    // -------------------------------------------------------------------------
+
+    private fun wishPairIdFor(u1: String, u2: String): String {
+        val sorted = listOf(u1.trim().lowercase(), u2.trim().lowercase()).sorted()
+        return "${sorted[0]}__${sorted[1]}"
+    }
+
+    private fun parseWishPairDoc(doc: DocumentSnapshot, me: String): WishPairState? {
+        val userA = doc.getString("userA")?.trim()?.lowercase().orEmpty()
+        val userB = doc.getString("userB")?.trim()?.lowercase().orEmpty()
+        if (userA.isBlank() || userB.isBlank()) return null
+        val isUserA = me.equals(userA, ignoreCase = true)
+        val isUserB = me.equals(userB, ignoreCase = true)
+        if (!isUserA && !isUserB) return null
+        val partner = if (isUserA) userB else userA
+        val myText = if (isUserA) doc.getString("textByUserA").orEmpty() else doc.getString("textByUserB").orEmpty()
+        val partnerText = if (isUserA) doc.getString("textByUserB").orEmpty() else doc.getString("textByUserA").orEmpty()
+        val myUpdatedAt = if (isUserA) (doc.getLong("updatedAtByUserA") ?: 0L) else (doc.getLong("updatedAtByUserB") ?: 0L)
+        val partnerUpdatedAt = if (isUserA) (doc.getLong("updatedAtByUserB") ?: 0L) else (doc.getLong("updatedAtByUserA") ?: 0L)
+        return WishPairState(
+            pairId = doc.id,
+            partnerUsername = partner,
+            status = doc.getString("status") ?: "PENDING",
+            requestedBy = doc.getString("requestedBy")?.trim()?.lowercase().orEmpty(),
+            targetUser = doc.getString("targetUser")?.trim()?.lowercase().orEmpty(),
+            myText = myText,
+            partnerText = partnerText,
+            myUpdatedAt = myUpdatedAt,
+            partnerUpdatedAt = partnerUpdatedAt,
+            updatedAt = doc.getLong("updatedAt") ?: 0L,
+        )
+    }
+
+    fun syncWishNotificationFromState() {
+        val me = currentUsername
+        val active = activeWishPair
+        if (me.isBlank() || !wishNotifEnabled || active == null || active.status != "ACTIVE") {
+            cancelWishPersistentNotification(appContext)
+            return
+        }
+        ioScope.launch {
+            syncWishPersistentNotification(
+                context = appContext,
+                username = me,
+                wishEnabled = wishNotifEnabled,
+                partnerUsername = active.partnerUsername,
+                partnerText = active.partnerText,
+            )
+        }
+    }
+
+    fun setWishNotificationEnabled(enabled: Boolean) {
+        wishNotifEnabled = enabled
+        prefs.edit().putBoolean(KEY_WISH_NOTIF_ENABLED, enabled).apply()
+        syncWishNotificationFromState()
+        if (currentUsername.isNotBlank()) {
+            MothBackgroundSync.syncState(appContext)
+        }
+    }
+
+    private fun startWishListeners(username: String) {
+        wishPairsListener?.remove()
+        wishPairsListener = db.collection("wish_pairs")
+            .whereArrayContains("users", username)
+            .addSnapshotListener { snap, err ->
+                if (err != null || snap == null || currentUsername != username) return@addSnapshotListener
+                val parsed = snap.documents.mapNotNull { parseWishPairDoc(it, username) }
+                val active = parsed.firstOrNull { it.status == "ACTIVE" }
+                val incoming = parsed.filter { it.status == "PENDING" && it.targetUser == username }
+                    .sortedByDescending { it.updatedAt }
+                val outgoing = parsed.firstOrNull { it.status == "PENDING" && it.requestedBy == username }
+
+                activeWishPair = active
+                pendingIncomingWishes = incoming
+                pendingOutgoingWish = outgoing
+                syncWishNotificationFromState()
+            }
+    }
+
+    fun requestWishPair(
+        peerUsername: String,
+        onError: (String) -> Unit = {},
+        onSuccess: () -> Unit = {},
+    ) {
+        val me = currentUsername
+        val target = peerUsername.trim().removePrefix("@").lowercase()
+        if (me.isBlank() || target.isBlank() || target == me || target == "support") {
+            onError("enter a valid username")
+            return
+        }
+        if (activeWishPair != null) {
+            onError("you are already paired with @${activeWishPair?.partnerUsername}. unpair first.")
+            return
+        }
+        ioScope.launch {
+            try {
+                val userDoc = db.collection("users").document(target).get().await()
+                if (!userDoc.exists()) {
+                    withContext(Dispatchers.Main) { onError("user @$target not found") }
+                    return@launch
+                }
+                val myLock = db.collection("wish_locks").document(me).get().await()
+                if (myLock.exists() && myLock.getString("status") == "ACTIVE") {
+                    val lockedWith = myLock.getString("partner").orEmpty()
+                    withContext(Dispatchers.Main) {
+                        onError("you are already paired${if (lockedWith.isNotBlank()) " with @$lockedWith" else ""}")
+                    }
+                    return@launch
+                }
+                val peerLock = db.collection("wish_locks").document(target).get().await()
+                if (peerLock.exists() && peerLock.getString("status") == "ACTIVE") {
+                    withContext(Dispatchers.Main) { onError("@$target is already paired with someone else") }
+                    return@launch
+                }
+
+                // Clear any previous pending outgoing request by me so only one pending outgoing exists
+                val existingMine = db.collection("wish_pairs")
+                    .whereArrayContains("users", me)
+                    .get()
+                    .await()
+                for (doc in existingMine.documents) {
+                    if (doc.getString("status") == "PENDING" && doc.getString("requestedBy") == me) {
+                        doc.reference.delete().await()
+                    }
+                }
+
+                val sorted = listOf(me, target).sorted()
+                val pairId = wishPairIdFor(me, target)
+                val now = System.currentTimeMillis()
+                db.collection("wish_pairs").document(pairId).set(
+                    mapOf(
+                        "users" to sorted,
+                        "userA" to sorted[0],
+                        "userB" to sorted[1],
+                        "status" to "PENDING",
+                        "requestedBy" to me,
+                        "targetUser" to target,
+                        "textByUserA" to "",
+                        "textByUserB" to "",
+                        "updatedAtByUserA" to 0L,
+                        "updatedAtByUserB" to 0L,
+                        "updatedAt" to now,
+                    )
+                ).await()
+                withContext(Dispatchers.Main) { onSuccess() }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { onError(e.localizedMessage ?: "failed to send pair request") }
+            }
+        }
+    }
+
+    fun respondWishPairRequest(
+        pair: WishPairState,
+        accept: Boolean,
+        onError: (String) -> Unit = {},
+    ) {
+        val me = currentUsername
+        if (me.isBlank()) return
+        val requester = pair.requestedBy.trim().lowercase()
+        ioScope.launch {
+            if (!accept) {
+                runCatching { db.collection("wish_pairs").document(pair.pairId).delete().await() }
+                return@launch
+            }
+            try {
+                val now = System.currentTimeMillis()
+                db.runTransaction { tx ->
+                    val myLockRef = db.collection("wish_locks").document(me)
+                    val peerLockRef = db.collection("wish_locks").document(requester)
+                    val pairRef = db.collection("wish_pairs").document(pair.pairId)
+
+                    val myLock = tx.get(myLockRef)
+                    if (myLock.exists() && myLock.getString("status") == "ACTIVE") {
+                        throw IllegalStateException("you already have an active pair")
+                    }
+                    val peerLock = tx.get(peerLockRef)
+                    if (peerLock.exists() && peerLock.getString("status") == "ACTIVE") {
+                        throw IllegalStateException("@$requester is already paired with someone else")
+                    }
+                    val pairSnap = tx.get(pairRef)
+                    if (!pairSnap.exists() || pairSnap.getString("status") != "PENDING") {
+                        throw IllegalStateException("request is no longer available")
+                    }
+
+                    tx.set(
+                        myLockRef,
+                        mapOf(
+                            "pairId" to pair.pairId,
+                            "partner" to requester,
+                            "status" to "ACTIVE",
+                            "updatedAt" to now,
+                        )
+                    )
+                    tx.set(
+                        peerLockRef,
+                        mapOf(
+                            "pairId" to pair.pairId,
+                            "partner" to me,
+                            "status" to "ACTIVE",
+                            "updatedAt" to now,
+                        )
+                    )
+                    tx.update(
+                        pairRef,
+                        mapOf(
+                            "status" to "ACTIVE",
+                            "updatedAt" to now,
+                        )
+                    )
+                }.await()
+                triggerExternalPushRelayAsync(
+                    appContext,
+                    JSONObject().apply {
+                        put("kind", "WISH")
+                        put("pairId", pair.pairId)
+                        put("recipient", requester)
+                        put("sender", me)
+                        put("status", "ACTIVE")
+                        put("partnerText", "")
+                    },
+                )
+
+                // Remove any other leftover pending requests involving me
+                val myDocs = db.collection("wish_pairs").whereArrayContains("users", me).get().await()
+                for (d in myDocs.documents) {
+                    if (d.id != pair.pairId && d.getString("status") == "PENDING") {
+                        runCatching { d.reference.delete().await() }
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    onError(e.localizedMessage ?: "could not accept pair request")
+                }
+            }
+        }
+    }
+
+    fun cancelOutgoingWishRequest(pairId: String) {
+        ioScope.launch {
+            runCatching { db.collection("wish_pairs").document(pairId).delete().await() }
+        }
+    }
+
+    fun updateMyWishText(text: String, onResult: (Boolean) -> Unit = {}) {
+        val me = currentUsername
+        val pair = activeWishPair ?: return
+        if (me.isBlank() || pair.status != "ACTIVE") return
+        val sorted = listOf(me.lowercase(), pair.partnerUsername.lowercase()).sorted()
+        val isUserA = me.equals(sorted[0], ignoreCase = true)
+        val trimmed = text.trim().take(240)
+        val now = System.currentTimeMillis()
+        ioScope.launch {
+            try {
+                val updates = if (isUserA) {
+                    mapOf(
+                        "textByUserA" to trimmed,
+                        "updatedAtByUserA" to now,
+                        "updatedAt" to now,
+                    )
+                } else {
+                    mapOf(
+                        "textByUserB" to trimmed,
+                        "updatedAtByUserB" to now,
+                        "updatedAt" to now,
+                    )
+                }
+                db.collection("wish_pairs").document(pair.pairId)
+                    .set(updates, SetOptions.merge())
+                    .await()
+                triggerExternalPushRelayAsync(
+                    appContext,
+                    JSONObject().apply {
+                        put("kind", "WISH")
+                        put("pairId", pair.pairId)
+                        put("recipient", pair.partnerUsername.lowercase())
+                        put("sender", me.lowercase())
+                        put("status", "ACTIVE")
+                        put("partnerText", trimmed)
+                    },
+                )
+                withContext(Dispatchers.Main) { onResult(true) }
+            } catch (_: Exception) {
+                withContext(Dispatchers.Main) { onResult(false) }
+            }
+        }
+    }
+
+    fun unpairWish() {
+        val me = currentUsername
+        val pair = activeWishPair ?: return
+        val partner = pair.partnerUsername
+        ioScope.launch {
+            runCatching { db.collection("wish_pairs").document(pair.pairId).delete().await() }
+            runCatching { db.collection("wish_locks").document(me).delete().await() }
+            runCatching { db.collection("wish_locks").document(partner).delete().await() }
+            triggerExternalPushRelayAsync(
+                appContext,
+                JSONObject().apply {
+                    put("kind", "WISH")
+                    put("pairId", pair.pairId)
+                    put("recipient", partner.lowercase())
+                    put("sender", me.lowercase())
+                    put("status", "UNPAIRED")
+                },
+            )
+            withContext(Dispatchers.Main) {
+                activeWishPair = null
+                cancelWishPersistentNotification(appContext)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
@@ -5193,7 +6781,7 @@ class MothState(
         @Volatile
         private var globalOpenChatPeer: String? = null
         @Volatile
-        private var globalIsForeground: Boolean = true
+        private var globalIsForeground: Boolean = false
         private val globalProcessingRelayIds = ConcurrentHashMap.newKeySet<String>()
 
         fun getActiveInstance(): MothState? = activeInstanceRef?.get()
@@ -5203,6 +6791,10 @@ class MothState(
             return !active.isDisposed &&
                 globalActiveInstanceId == active.instanceToken &&
                 active.currentUsername.equals(username, ignoreCase = true)
+        }
+
+        fun isUiForegroundFor(username: String): Boolean {
+            return globalIsForeground && hasActiveUiInstanceFor(username)
         }
 
         fun disposeActiveUiIfPresent() {
@@ -5225,13 +6817,16 @@ class MothState(
                     val docId = doc.id
                     if (!globalProcessingRelayIds.add(docId)) continue
                     try {
-                        active.handleIncomingRelayDoc(savedUser, doc, allowHeadless = false)
-                        doc.reference.delete().await()
+                        val handled = active.handleIncomingRelayDoc(savedUser, doc, allowHeadless = false)
+                        if (handled) {
+                            doc.reference.delete().await()
+                        }
                     } catch (_: Exception) {
                     } finally {
                         globalProcessingRelayIds.remove(docId)
                     }
                 }
+                active.flushPendingReceipts(savedUser)
                 return
             }
 
@@ -5243,13 +6838,16 @@ class MothState(
                     val docId = doc.id
                     if (!globalProcessingRelayIds.add(docId)) continue
                     try {
-                        tempState.handleIncomingRelayDoc(savedUser, doc, allowHeadless = true)
-                        doc.reference.delete().await()
+                        val handled = tempState.handleIncomingRelayDoc(savedUser, doc, allowHeadless = true)
+                        if (handled) {
+                            doc.reference.delete().await()
+                        }
                     } catch (_: Exception) {
                     } finally {
                         globalProcessingRelayIds.remove(docId)
                     }
                 }
+                tempState.flushPendingReceipts(savedUser)
             } finally {
                 tempState.dispose()
                 tempScope.cancel()
@@ -5294,6 +6892,7 @@ class MothState(
                 .setContentText(body)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setSound(soundUri)
                 .setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE)
                 .setAutoCancel(true)
@@ -5362,6 +6961,7 @@ class MothState(
         fun ensureFarlightNotificationChannel(nm: NotificationManager) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 runCatching { nm.deleteNotificationChannel("moth_messages") }
+                runCatching { nm.deleteNotificationChannel("farlight_messages_v2") }
                 if (nm.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
                     val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
                     val audioAttrs = AudioAttributes.Builder()
@@ -5374,6 +6974,7 @@ class MothState(
                         NotificationManager.IMPORTANCE_HIGH,
                     ).apply {
                         description = "Notifications for incoming Farlight messages and calls"
+                        lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
                         setSound(soundUri, audioAttrs)
                         enableVibration(true)
                         vibrationPattern = longArrayOf(0L, 180L, 90L, 180L)
@@ -5381,6 +6982,135 @@ class MothState(
                     nm.createNotificationChannel(channel)
                 }
             }
+        }
+
+        fun ensureWishNotificationChannel(nm: NotificationManager) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching { nm.deleteNotificationChannel("farlight_wish_v1") }
+                if (nm.getNotificationChannel(WISH_CHANNEL_ID) == null) {
+                    val channel = NotificationChannel(
+                        WISH_CHANNEL_ID,
+                        "Farlight Wish",
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply {
+                        description = "Persistent status bar note from your paired Wish user"
+                        lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                        setShowBadge(false)
+                        setSound(null, null)
+                        enableVibration(false)
+                    }
+                    nm.createNotificationChannel(channel)
+                }
+            }
+        }
+
+        fun cancelWishPersistentNotification(context: Context) {
+            val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(WISH_NOTIF_ID)
+        }
+
+        suspend fun syncWishPersistentNotification(
+            context: Context,
+            username: String,
+            wishEnabled: Boolean,
+            partnerUsername: String?,
+            partnerText: String?,
+        ) {
+            val appCtx = context.applicationContext
+            if (!wishEnabled || username.isBlank() || partnerUsername.isNullOrBlank()) {
+                cancelWishPersistentNotification(appCtx)
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val granted = ContextCompat.checkSelfPermission(
+                    appCtx,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) return
+            }
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            ensureWishNotificationChannel(nm)
+
+            val launchIntent = Intent(appCtx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                appCtx,
+                WISH_NOTIF_ID,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val cleanPartner = partnerUsername.trim().removePrefix("@")
+            val bodyText = partnerText?.trim()?.takeIf { it.isNotBlank() }
+                ?: "waiting for @$cleanPartner to write..."
+            val peerBitmap = buildNotificationAvatarBitmap(appCtx, cleanPartner)
+
+            val notification = NotificationCompat.Builder(appCtx, WISH_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_moth_notification)
+                .setColor(0xFFFFB43B.toInt())
+                .setLargeIcon(peerBitmap)
+                .setContentTitle("wish • @$cleanPartner")
+                .setContentText(bodyText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setShowWhen(false)
+                .setContentIntent(pendingIntent)
+                .build()
+
+            nm.notify(WISH_NOTIF_ID, notification)
+        }
+
+        suspend fun refreshWishNotificationFromFirestore(context: Context, username: String) {
+            val appCtx = context.applicationContext
+            val cleanUser = username.trim().lowercase()
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val wishEnabled = prefs.getBoolean(KEY_WISH_NOTIF_ENABLED, false)
+            if (!wishEnabled || cleanUser.isBlank()) {
+                cancelWishPersistentNotification(appCtx)
+                return
+            }
+            try {
+                try {
+                    FirebaseApp.initializeApp(appCtx)
+                } catch (_: Exception) {}
+                val firestore = FirebaseFirestore.getInstance(
+                    appCtx.getString(R.string.firestore_database_id)
+                )
+                val snap = firestore.collection("wish_pairs")
+                    .whereArrayContains("users", cleanUser)
+                    .get()
+                    .await()
+                val activeDoc = snap.documents.firstOrNull { it.getString("status") == "ACTIVE" }
+                if (activeDoc == null) {
+                    cancelWishPersistentNotification(appCtx)
+                    return
+                }
+                val userA = activeDoc.getString("userA")?.trim()?.lowercase().orEmpty()
+                val userB = activeDoc.getString("userB")?.trim()?.lowercase().orEmpty()
+                val isUserA = cleanUser == userA
+                val partner = if (isUserA) userB else userA
+                val partnerText = if (isUserA) {
+                    activeDoc.getString("textByUserB").orEmpty()
+                } else {
+                    activeDoc.getString("textByUserA").orEmpty()
+                }
+                syncWishPersistentNotification(
+                    context = appCtx,
+                    username = cleanUser,
+                    wishEnabled = true,
+                    partnerUsername = partner,
+                    partnerText = partnerText,
+                )
+            } catch (_: Exception) {}
         }
 
         private fun renderCircularAvatarBitmap(
@@ -5502,59 +7232,95 @@ class MothState(
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
+            val safeTitle = senderTitle.trim().ifBlank {
+                senderHandle.trim().removePrefix("@").ifBlank { "farlight" }
+            }
+            val previewsEnabled = appCtx
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_NOTIF_PREVIEW, true)
+            val dao = ChatDatabaseProvider.get(appCtx).mothDao()
+            val chatMeta = if (chatId.isNotBlank()) runCatching { dao.getChat(chatId) }.getOrNull() else null
+            val isGroupChat = chatMeta?.isGroup == true || safeTitle.contains(" • ")
+
             val peerBitmap = buildNotificationAvatarBitmap(appCtx, senderHandle.ifBlank { openTarget })
             val meBitmap = buildSelfNotificationAvatarBitmap(appCtx, ownerUsername)
             val mePerson = Person.Builder()
+                .setKey("farlight_self_${ownerUsername.ifBlank { "me" }}")
                 .setName("you")
                 .setIcon(IconCompat.createWithBitmap(meBitmap))
                 .build()
             val peerPerson = Person.Builder()
-                .setName(senderTitle)
+                .setKey("farlight_peer_${senderHandle.ifBlank { openTarget }.ifBlank { safeTitle }}")
+                .setName(safeTitle)
                 .setIcon(IconCompat.createWithBitmap(peerBitmap))
                 .build()
 
             val style = NotificationCompat.MessagingStyle(mePerson)
+                .setGroupConversation(isGroupChat)
+            if (isGroupChat) {
+                style.setConversationTitle(safeTitle)
+            }
+
             val unreadMsgs = if (ownerUsername.isNotBlank() && chatId.isNotBlank()) {
                 runCatching {
-                    ChatDatabaseProvider.get(appCtx).mothDao()
-                        .getMessagesByChatOnce(ownerUsername, chatId)
+                    dao.getMessagesByChatOnce(ownerUsername, chatId)
                         .filter { !it.isDeleted && !it.senderUsername.equals(ownerUsername, ignoreCase = true) && it.status != MessageStatus.READ.name }
                 }.getOrDefault(emptyList())
             } else emptyList()
 
             val messagesToDisplay = unreadMsgs.ifEmpty {
-                val allIncoming = runCatching {
-                    ChatDatabaseProvider.get(appCtx).mothDao()
-                        .getMessagesByChatOnce(ownerUsername, chatId)
-                        .filter { !it.isDeleted && !it.senderUsername.equals(ownerUsername, ignoreCase = true) }
-                }.getOrDefault(emptyList())
-                allIncoming.takeLast(1)
+                if (ownerUsername.isNotBlank() && chatId.isNotBlank()) {
+                    val allIncoming = runCatching {
+                        dao.getMessagesByChatOnce(ownerUsername, chatId)
+                            .filter { !it.isDeleted && !it.senderUsername.equals(ownerUsername, ignoreCase = true) }
+                    }.getOrDefault(emptyList())
+                    allIncoming.takeLast(1)
+                } else emptyList()
+            }
+
+            var latestSummaryText = if (!previewsEnabled) {
+                "new encrypted message"
+            } else {
+                fallbackBody.trim().ifBlank { "new encrypted message" }
             }
 
             if (messagesToDisplay.isNotEmpty()) {
                 messagesToDisplay.forEach { msg ->
                     val isMine = msg.senderUsername.equals(ownerUsername, ignoreCase = true)
                     val msgPerson = if (isMine) mePerson else {
-                        val msgSender = msg.senderUsername.ifBlank { senderTitle }
-                        if (msgSender.equals(senderTitle, ignoreCase = true)) {
+                        val msgSender = msg.senderUsername.ifBlank { safeTitle }
+                        if (msgSender.equals(safeTitle, ignoreCase = true)) {
                             peerPerson
                         } else {
                             Person.Builder()
+                                .setKey("farlight_peer_${msgSender.lowercase()}")
                                 .setName(msgSender)
                                 .setIcon(IconCompat.createWithBitmap(buildNotificationAvatarBitmap(appCtx, msgSender)))
                                 .build()
                         }
                     }
-                    val displayLine = when {
-                        msg.attachmentType == AttachmentType.CALL.name ->
-                            if (msg.attachmentName == CallDirection.MISSED.name) "missed voice call" else "voice call"
-                        msg.text.isNotBlank() -> msg.text
-                        else -> msg.attachmentName ?: (msg.attachmentType?.lowercase() ?: "message")
+                    val displayLine = if (!previewsEnabled) {
+                        "new encrypted message"
+                    } else {
+                        when {
+                            msg.attachmentType == AttachmentType.CALL.name ->
+                                if (msg.attachmentName == CallDirection.MISSED.name) "missed voice call" else "voice call"
+                            msg.text.isNotBlank() -> msg.text.trim()
+                            msg.attachmentType == AttachmentType.PHOTO.name -> "photo"
+                            msg.attachmentType == AttachmentType.VIDEO.name -> "video"
+                            msg.attachmentType == AttachmentType.VOICE.name -> "voice message"
+                            msg.attachmentType == AttachmentType.STICKER.name -> "sticker"
+                            msg.attachmentType == AttachmentType.FILE.name ->
+                                msg.attachmentName?.trim()?.takeIf { it.isNotBlank() } ?: "file"
+                            else -> msg.attachmentName?.trim()?.takeIf { it.isNotBlank() } ?: "new message"
+                        }
                     }
-                    style.addMessage(displayLine, msg.timestamp, msgPerson)
+                    val msgTs = if (msg.timestamp > 0L) msg.timestamp else System.currentTimeMillis()
+                    style.addMessage(displayLine, msgTs, msgPerson)
+                    latestSummaryText = displayLine
                 }
-            } else if (fallbackBody.isNotBlank()) {
-                style.addMessage(fallbackBody, System.currentTimeMillis(), peerPerson)
+            } else {
+                style.addMessage(latestSummaryText, System.currentTimeMillis(), peerPerson)
             }
 
             val remoteInput = RemoteInput.Builder(NotificationReplyReceiver.KEY_TEXT_REPLY)
@@ -5565,9 +7331,9 @@ class MothState(
                 putExtra(NotificationReplyReceiver.EXTRA_CHAT_ID, chatId)
                 putExtra(NotificationReplyReceiver.EXTRA_OPEN_TARGET, openTarget)
                 putExtra(NotificationReplyReceiver.EXTRA_NOTIF_ID, notifId)
-                putExtra(NotificationReplyReceiver.EXTRA_SENDER_TITLE, senderTitle)
+                putExtra(NotificationReplyReceiver.EXTRA_SENDER_TITLE, safeTitle)
                 putExtra(NotificationReplyReceiver.EXTRA_SENDER_HANDLE, senderHandle)
-                putExtra(NotificationReplyReceiver.EXTRA_INCOMING_BODY, fallbackBody)
+                putExtra(NotificationReplyReceiver.EXTRA_INCOMING_BODY, latestSummaryText)
             }
             val replyPending = PendingIntent.getBroadcast(
                 appCtx,
@@ -5585,14 +7351,25 @@ class MothState(
                 .build()
 
             val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val publicVersion = NotificationCompat.Builder(appCtx, NOTIF_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_moth_notification)
+                .setColor(0xFFFFB43B.toInt())
+                .setContentTitle("farlight")
+                .setContentText("new encrypted message")
+                .build()
+
             val builder = NotificationCompat.Builder(appCtx, NOTIF_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_moth_notification)
                 .setColor(0xFFFFB43B.toInt())
                 .setLargeIcon(peerBitmap)
+                .setContentTitle(safeTitle)
+                .setContentText(latestSummaryText)
                 .setStyle(style)
                 .addAction(replyAction)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setVisibility(if (previewsEnabled) NotificationCompat.VISIBILITY_PUBLIC else NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion)
                 .setOnlyAlertOnce(alertOnce)
                 .setAutoCancel(true)
                 .setContentIntent(openPending)
@@ -5661,13 +7438,62 @@ class MothState(
         private const val KEY_MSG_NOTIF = "pref_msg_notifications"
         private const val KEY_CALL_NOTIF = "pref_call_notifications"
         private const val KEY_NOTIF_PREVIEW = "pref_notif_previews"
+        private const val KEY_SAVE_MEDIA_DEFAULT = "pref_save_media_default"
+        private const val KEY_SAVE_MEDIA_USER_PREFIX = "pref_save_media_user_"
+        private const val KEY_PENDING_RECEIPTS = "pref_pending_receipts"
         private const val KEY_FARLIGHT_DAY_KEY = "pref_farlight_usage_day"
         private const val KEY_FARLIGHT_SECONDS = "pref_farlight_usage_sec"
-        const val NOTIF_CHANNEL_ID = "farlight_messages_v2"
+        private const val KEY_WISH_NOTIF_ENABLED = "pref_wish_notif_enabled"
+        private const val KEY_PUSH_RELAY_URL = "pref_push_relay_url"
+        private const val DEFAULT_PUSH_RELAY_URL = ""
+        const val NOTIF_CHANNEL_ID = "farlight_messages_v3"
+        const val WISH_CHANNEL_ID = "farlight_wish_v2"
+        const val WISH_NOTIF_ID = 44029
         private const val BURN_STEP_MS = 1500L
         private const val BURN_DURATION_MS = 10 * BURN_STEP_MS
         private const val MAX_RELAY_ATTACHMENT_BYTES = 600 * 1024
+        private const val INLINE_RELAY_THRESHOLD_BYTES = 450 * 1024
+        private const val CHUNK_RELAY_BYTES = 450 * 1024
+        private const val MAX_VIDEO_SIZE_BYTES = 70L * 1024L * 1024L
         private const val MAX_AVATAR_BYTES = 150 * 1024
+
+        private val pushHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .writeTimeout(6, TimeUnit.SECONDS)
+                .build()
+        }
+
+        private val pushMediaType = "application/json; charset=utf-8".toMediaType()
+
+        fun resolvePushRelayUrl(context: Context): String {
+            val saved = context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_PUSH_RELAY_URL, null)
+                ?.trim()
+                .orEmpty()
+            return when {
+                saved.startsWith("https://") || saved.startsWith("http://") -> saved
+                DEFAULT_PUSH_RELAY_URL.startsWith("https://") || DEFAULT_PUSH_RELAY_URL.startsWith("http://") -> DEFAULT_PUSH_RELAY_URL
+                else -> ""
+            }
+        }
+
+        fun triggerExternalPushRelayAsync(context: Context, payload: JSONObject) {
+            val appCtx = context.applicationContext
+            val url = resolvePushRelayUrl(appCtx)
+            if (url.isBlank()) return
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                try {
+                    val req = Request.Builder()
+                        .url(url)
+                        .post(payload.toString().toRequestBody(pushMediaType))
+                        .build()
+                    pushHttpClient.newCall(req).execute().use { /* consume & close */ }
+                } catch (_: Exception) {}
+            }
+        }
 
         fun fcmTopicForUser(username: String): String {
             val clean = username.trim().removePrefix("@").lowercase()
@@ -5725,17 +7551,21 @@ class MothState(
         } catch (_: Exception) {}
     }
 
-    private val recipientFcmTokenCache = ConcurrentHashMap<String, String>()
+    private data class CachedFcmToken(val token: String, val fetchedAtMs: Long)
+    private val recipientFcmTokenCache = ConcurrentHashMap<String, CachedFcmToken>()
 
     private suspend fun resolveRecipientFcmToken(recipient: String): String? {
         val clean = recipient.trim().removePrefix("@").lowercase()
         if (clean.isBlank() || clean == "support") return null
-        recipientFcmTokenCache[clean]?.let { return it }
+        val now = System.currentTimeMillis()
+        recipientFcmTokenCache[clean]?.let { cached ->
+            if ((now - cached.fetchedAtMs) < 120_000L) return cached.token
+        }
         return try {
             val snap = db.collection("users").document(clean).get().await()
             val token = snap.getString("fcmToken")?.trim().orEmpty()
             if (token.isNotBlank()) {
-                recipientFcmTokenCache[clean] = token
+                recipientFcmTokenCache[clean] = CachedFcmToken(token, now)
                 token
             } else null
         } catch (_: Exception) {
